@@ -691,6 +691,7 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
 }
 
 #[test]
+#[allow(clippy::assertions_on_constants, reason = "the fork's premise is the constant itself")]
 fn offline_names_play_without_an_owner_in_this_fork() {
     assert!(GATE_OPEN);
     let store = MemoryStore::default();
