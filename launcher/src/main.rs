@@ -2075,6 +2075,30 @@ impl Launcher {
         .detach();
     }
 
+    /// Picks an existing Minecraft folder, such as SKlauncher's, and starts preparation from it.
+    fn choose_folder_and_prepare(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = paths.await {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings.minecraft_dir = Some(path);
+                        this.settings.minecraft_jar = None;
+                        this.save_settings();
+                        this.prepare(backend::MinecraftFrom::Install);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Picks a Minecraft client jar to prepare from; preparing checks it is the right one.
     fn choose_jar(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
