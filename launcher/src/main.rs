@@ -1749,8 +1749,8 @@ impl Launcher {
         cx.notify();
     }
 
-    /// Prepares the selected version, its Minecraft files from the player's install or, for an
-    /// owner who asks, from Mojang.
+    /// Prepares the selected version, its Minecraft files from the player's install or from
+    /// Mojang's public files, which need no owning account.
     fn prepare(&mut self, from: backend::MinecraftFrom) {
         let Some(tag) = self.selected().cloned() else {
             return;
@@ -2067,30 +2067,6 @@ impl Launcher {
                     let _ = this.update(cx, |this, cx| {
                         this.settings.minecraft_dir = Some(path);
                         this.save_settings();
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Picks an existing Minecraft folder, such as SKlauncher's, and starts preparation from it.
-    fn choose_folder_and_prepare(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = paths.await {
-                if let Some(path) = paths.pop() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.settings.minecraft_dir = Some(path);
-                        this.settings.minecraft_jar = None;
-                        this.save_settings();
-                        this.prepare(backend::MinecraftFrom::Install);
                         cx.notify();
                     });
                 }

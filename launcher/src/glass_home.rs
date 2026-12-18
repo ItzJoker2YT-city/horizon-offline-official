@@ -104,8 +104,8 @@ impl Launcher {
             .children(self.glass_minecraft_actions(tag, prepared, java.is_some(), cx))
     }
 
-    /// Actions for the Minecraft files Horizon prepares from. The download uses Mojang's
-    /// owner-checked path; the import path is useful for an existing SKlauncher installation.
+    /// Actions for the Minecraft files Horizon prepares from. The download takes them from
+    /// Mojang's public files: no owning account is needed, as in SKlauncher's offline download.
     fn glass_minecraft_actions(
         &self,
         tag: &str,
@@ -117,40 +117,26 @@ impl Launcher {
             return None;
         }
         let t = self.theme;
-        let import = ui::quiet_icon(
-            "import-sklauncher",
-            Some("folder-01"),
-            tr("Import from SKlauncher"),
+        let download = ui::solid(
+            "download-minecraft",
+            tr("Download Minecraft files"),
             44.,
+            14.,
             &t,
         )
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.choose_folder_and_prepare(cx);
+            this.prepare(backend::MinecraftFrom::Mojang);
             cx.notify();
         }));
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
-            .child(import);
-        if self.owner == Some(true) {
-            let download = ui::solid(
-                "download-minecraft",
-                tr("Download Minecraft files"),
-                44.,
-                14.,
-                &t,
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.prepare(backend::MinecraftFrom::Mojang);
-                cx.notify();
-            }));
-            Some(actions.child(download))
-        } else {
-            Some(actions)
-        }
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(download),
+        )
     }
 
     /// The edition tabs (`Tabs`, size `sm`): the instance's own lit. An instance's edition is

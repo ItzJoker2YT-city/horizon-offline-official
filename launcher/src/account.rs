@@ -28,7 +28,8 @@ pub const NOT_CONFIGURED: &str =
 
 /// This fork plays without an account that owns the game: the owner gate stays open, as if the
 /// hidden developer option (`offline_without_owner`) were always on. Downloading the game from
-/// Mojang still needs an owner (`backend::download_for_owner`).
+/// Mojang needs no owning account (`backend::download_public`); the Java instance's download
+/// and the refill keep the owner gate (`backend::download_for_owner`).
 pub const GATE_OPEN: bool = true;
 /// What every Play says while no account in the launcher owns the game.
 pub const NEEDS_OWNER: &str =
