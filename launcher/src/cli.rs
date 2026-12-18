@@ -736,8 +736,8 @@ enum Cmd {
         /// folder chosen in the launcher, then every launcher's default)
         #[arg(long, conflicts_with = "download")]
         minecraft: Option<PathBuf>,
-        /// Download Minecraft from Mojang for the signed-in account that owns it, instead of
-        /// using an install
+        /// Download Minecraft from Mojang's public files (no owning account needed), instead
+        /// of using an install
         #[arg(long)]
         download: bool,
         /// The installed version (default: the selected one)

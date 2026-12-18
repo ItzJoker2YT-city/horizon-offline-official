@@ -2149,6 +2149,34 @@ fn download_for_owner(
     download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
 }
 
+/// The owner gate's answer without its refusal: Mojang's files are public, so they download
+/// with or without an owning account (what SKlauncher's offline download does). The gate is
+/// still asked, so a signed-in owner's sign-in is renewed and, with one, named in the log.
+fn download_public(
+    pins: &sources::Pins,
+    dir: &Path,
+    fetch: sources::Fetch,
+    log: &dyn Fn(String),
+) -> Result<(), String> {
+    let mut accounts = account::Accounts::load();
+    let owner = match account::launch(
+        &account::Endpoints::live(),
+        account::client_id().as_deref(),
+        account::store(),
+        &mut accounts,
+    ) {
+        Ok(account::Launch {
+            owner: Some((owner, _)),
+            ..
+        }) => Some(owner.name),
+        _ => None,
+    };
+    if let Err(e) = accounts.save() {
+        log(format!("Horizon: the accounts are not saved: {e}"));
+    }
+    mojang_files(pins, dir, fetch, log, owner.as_deref())
+}
+
 /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
 /// Horizon's own game folder, in the official launcher's layout, for an account that owns the
 /// game (asked again now). Returns that folder.
@@ -2267,6 +2295,40 @@ pub fn java_game(
     )
 }
 
+/// The shared download of Mojang's public files (what is already there and whole is kept).
+/// With an owner, the log and the error name it; without, they say the download needed no
+/// owning account.
+fn mojang_files(
+    pins: &sources::Pins,
+    dir: &Path,
+    fetch: sources::Fetch,
+    log: &dyn Fn(String),
+    owner: Option<&str>,
+) -> Result<(), String> {
+    let v = &pins.version;
+    let os = match sources::Os::current() {
+        sources::Os::Linux => "linux",
+        sources::Os::MacOs => "osx",
+        sources::Os::Windows => "windows",
+    };
+    match owner {
+        Some(name) => log(format!(
+            "{name} owns Minecraft: downloading {v} from Mojang"
+        )),
+        None => log(format!(
+            "Downloading {v} from Mojang without an owning account: its files are public"
+        )),
+    };
+    mojang::download(pins, dir, os, 8, fetch, &mojang::CANCEL, log).map_err(|e| match owner {
+        Some(name) => {
+            format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
+        }
+        None => format!(
+            "\n  • Horizon tried to download {v} from Mojang without an owning account, but: {e}"
+        ),
+    })
+}
+
 /// What [`download_for_owner`] does with the owner gate's answer: Mojang's files only for its
 /// `owner`, an account the services said owns the game just now.
 fn download_for(
@@ -2282,20 +2344,7 @@ fn download_for(
         Ok(account::Launch {
             owner: Some((owner, _)),
             ..
-        }) => {
-            let name = owner.name;
-            log(format!(
-                "{name} owns Minecraft: downloading {v} from Mojang"
-            ));
-            let os = match sources::Os::current() {
-                sources::Os::Linux => "linux",
-                sources::Os::MacOs => "osx",
-                sources::Os::Windows => "windows",
-            };
-            mojang::download(pins, dir, os, 8, fetch, &mojang::CANCEL, log).map_err(|e| {
-                format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
-            })
-        }
+        }) => mojang_files(pins, dir, fetch, log, Some(&owner.name)),
         // An owner by its last answer, who can't be asked now.
         Ok(pass) => Err(format!(
             "\n  • Downloading {v} from Mojang needs your Microsoft account, which could not be \
@@ -2423,7 +2472,9 @@ pub enum MinecraftFrom {
     /// The player's own install (any launcher's); Mojang only when none has the version and an
     /// account that owns the game is signed in.
     Install,
-    /// Mojang, for the signed-in account that owns the game ("Download and prepare").
+    /// Mojang's public files ("Download Minecraft files"): no owning account needed, as in
+    /// SKlauncher's offline download; a signed-in owner is named in the log when the gate
+    /// still says so.
     Mojang,
 }
 
@@ -2503,13 +2554,11 @@ pub fn preparer(
             Ok(body)
         };
         let linked = data_dir().join("linked-minecraft");
-        // Without a signed-in owner, Mojang's download can't happen: the player's own install
-        // is used instead.
-        let mojang =
-            from == MinecraftFrom::Mojang && account::Accounts::load().has_owner(account::store());
-        if mojang {
-            // Straight from Mojang (what is already there and whole is kept), for an owner only.
-            download_for_owner(&pins, &own, &fetch, log)
+        // Mojang's files are public, so the download needs no owning account (what
+        // SKlauncher's offline download does); a signed-in owner is named in the log when
+        // the gate still says so. What is already there and whole is kept.
+        if from == MinecraftFrom::Mojang {
+            download_public(&pins, &own, &fetch, log)
                 .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
             own
         } else {
@@ -4828,9 +4877,11 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
-    /// account the services said owns the game: never without one, and never past the gate by
-    /// the developer option (`Settings::dev_offline`), whose pass has no owner.
+    /// The strict gate's answer decides [`download_for`]: Mojang's game files (client jar,
+    /// libraries, assets) are fetched only for an account the services said owns the game —
+    /// never without one, and never past the gate by the developer option
+    /// (`Settings::dev_offline`), whose pass has no owner. The no-owner download goes through
+    /// [`download_public`] instead, which the gate never refuses.
     #[test]
     fn mojang_downloads_only_for_an_owner() {
         let dir = std::env::temp_dir().join(format!("horizon-owner-only-{}", std::process::id()));
@@ -4891,8 +4942,9 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
 
-        // In the sources: one call downloads the game, in `download_for`, and the only caller
-        // of that asks the strict gate. Game-file hosts appear nowhere else.
+        // In the sources: the one call that downloads the game is in `mojang_files`, reached
+        // through the strict gate's answer (`download_for`) or the no-owner download
+        // (`download_public`). Game-file hosts appear nowhere else.
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.clone()];
         let mut sources = Vec::new();
@@ -4923,7 +4975,12 @@ mod tests {
             let start = backend.find(&format!("\nfn {f}(")).unwrap();
             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
         };
-        assert!(body("download_for").contains("mojang::download("));
+        // The public files download once, through `mojang_files`, with or without an owner.
+        assert!(body("mojang_files").contains("mojang::download("));
+        assert!(body("download_for").contains("mojang_files("));
+        assert!(body("download_public").contains("mojang_files("));
+        assert!(body("download_public").contains("account::launch("));
+        assert!(!body("download_public").contains("launch_for_game("));
         assert!(body("download_for_owner").contains("account::launch("));
         assert!(!body("download_for_owner").contains("launch_for_game("));
         // `download_for` is defined once and called once, by `download_for_owner`.

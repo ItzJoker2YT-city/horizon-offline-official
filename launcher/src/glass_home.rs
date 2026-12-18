@@ -101,6 +101,42 @@ impl Launcher {
             .child(self.home_title(cx))
             .child(self.played_text(cx))
             .child(actions)
+            .children(self.glass_minecraft_actions(tag, prepared, java.is_some(), cx))
+    }
+
+    /// Actions for the Minecraft files Horizon prepares from. The download takes them from
+    /// Mojang's public files: no owning account is needed, as in SKlauncher's offline download.
+    fn glass_minecraft_actions(
+        &self,
+        tag: &str,
+        prepared: bool,
+        java: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if java || tag.is_empty() || prepared || self.preparing {
+            return None;
+        }
+        let t = self.theme;
+        let download = ui::solid(
+            "download-minecraft",
+            tr("Download Minecraft files"),
+            44.,
+            14.,
+            &t,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.prepare(backend::MinecraftFrom::Mojang);
+            cx.notify();
+        }));
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(download),
+        )
     }
 
     /// The edition tabs (`Tabs`, size `sm`): the instance's own lit. An instance's edition is

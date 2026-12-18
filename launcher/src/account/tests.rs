@@ -691,6 +691,10 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
 }
 
 #[test]
+#[allow(
+    clippy::assertions_on_constants,
+    reason = "the fork's premise is the constant itself"
+)]
 fn offline_names_play_without_an_owner_in_this_fork() {
     assert!(GATE_OPEN);
     let store = MemoryStore::default();
@@ -707,13 +711,18 @@ fn offline_names_play_without_an_owner_in_this_fork() {
         .unwrap();
     accounts.remove(&store, UUID).unwrap();
     assert!(!accounts.has_owner(&store));
-    // `launch` itself still tells there is no owner (downloads need one)...
+    // `launch` itself still tells there is no owner (downloads need one); the game's gate is
+    // open in this fork (`GATE_OPEN`), so `launch_for_game` no longer refuses the name.
     let (_, ep) = mock(|m| m.owns_game = false);
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false);
-    assert_eq!(refused.unwrap_err(), NoOwner::default());
+    assert_eq!(
+        launch(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
+        NoOwner::default()
+    );
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false).unwrap();
+    assert!(pass.session.is_none() && pass.owner.is_none() && pass.offline.is_none());
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false);
-    assert_eq!(refused.unwrap_err(), NoOwner::default());
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false).unwrap();
+    assert!(pass.session.is_none() && pass.owner.is_none());
 }
 
 #[test]

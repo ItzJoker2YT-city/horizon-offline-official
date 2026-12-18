@@ -10,8 +10,8 @@ mod cli;
 mod cli_tools;
 mod collection;
 mod console;
-mod crash_log;
 mod console_page;
+mod crash_log;
 mod cull;
 mod datapacks_page;
 mod dev_options;
@@ -1749,8 +1749,8 @@ impl Launcher {
         cx.notify();
     }
 
-    /// Prepares the selected version, its Minecraft files from the player's install or, for an
-    /// owner who asks, from Mojang.
+    /// Prepares the selected version, its Minecraft files from the player's install or from
+    /// Mojang's public files, which need no owning account.
     fn prepare(&mut self, from: backend::MinecraftFrom) {
         let Some(tag) = self.selected().cloned() else {
             return;
@@ -2088,7 +2088,7 @@ impl Launcher {
                 if let Some(path) = paths.pop() {
                     let _ = this.update(cx, |this, cx| {
                         this.settings.minecraft_jar = Some(path);
-                        this.settings.save();
+                        this.save_settings();
                         cx.notify();
                     });
                 }
@@ -3217,7 +3217,10 @@ impl Launcher {
                 .id("launcher-version")
                 .px(px(8.))
                 .pt(px(6.))
-                .child(trf("Offline launcher {version}", &[("version", backend::VERSION)]))
+                .child(trf(
+                    "Offline launcher {version}",
+                    &[("version", backend::VERSION)],
+                ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.version_clicked();
                     cx.notify();
@@ -3554,7 +3557,7 @@ impl Launcher {
                 jar_buttons.child(button("auto-jar", "Automatic", Kind::Ghost, &t).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.settings.minecraft_jar = None;
-                        this.settings.save();
+                        this.save_settings();
                         cx.notify();
                     }),
                 ));
@@ -5994,7 +5997,10 @@ mod tests {
             PlayPress::PrepareThenPlay
         );
         // This fork (`account::GATE_OPEN`): no owner prepares from the player's own install.
-        assert_eq!(play_press(false, Some(false), false), PlayPress::PrepareThenPlay);
+        assert_eq!(
+            play_press(false, Some(false), false),
+            PlayPress::PrepareThenPlay
+        );
         assert_eq!(play_press(false, None, false), PlayPress::PrepareThenPlay);
         assert!(!super::starts_now(false, false, false));
         assert_eq!(play_press(false, Some(true), true), PlayPress::Nothing);

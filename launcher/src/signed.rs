@@ -180,7 +180,7 @@ mod tests {
         .is_err());
         for tag in ["v0.2.81", "nightly", "nightly-2026-10-27"] {
             assert!(
-                digest(tag, "horizon.zip", &keys, &nightly).is_err(),
+                digest(REPO, tag, "horizon.zip", &keys, &nightly).is_err(),
                 "{tag}"
             );
         }
@@ -195,7 +195,7 @@ mod tests {
         let refused = nightly_digest("nightly", VERSION, "horizon.zip", &keys, old).unwrap_err();
         assert!(refused.contains("SHA256SUMS.v2.sig"), "{refused}");
         let release = serving("v0.2.81", "v0.2.81");
-        assert!(digest("v0.2.81", "horizon.zip", &keys, &release).is_ok());
+        assert!(digest(REPO, "v0.2.81", "horizon.zip", &keys, &release).is_ok());
         assert!(nightly_digest("nightly", VERSION, "horizon.zip", &keys, &release).is_err());
     }
 }
