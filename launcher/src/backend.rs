@@ -2312,7 +2312,9 @@ fn mojang_files(
         sources::Os::Windows => "windows",
     };
     match owner {
-        Some(name) => log(format!("{name} owns Minecraft: downloading {v} from Mojang")),
+        Some(name) => log(format!(
+            "{name} owns Minecraft: downloading {v} from Mojang"
+        )),
         None => log(format!(
             "Downloading {v} from Mojang without an owning account: its files are public"
         )),

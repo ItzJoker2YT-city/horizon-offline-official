@@ -2410,13 +2410,13 @@ fn launch_as(
         accounts.offline_selected.clone(),
         accounts.offline.clone(),
     );
-    let pass = accounts
-        .play_as(store, who.clone())
-        .and_then(|()| match launch(ep, client_id, store, accounts) {
+    let pass = accounts.play_as(store, who.clone()).and_then(|()| {
+        match launch(ep, client_id, store, accounts) {
             // This fork: no owner plays offline, as `launch_for_game` lets it.
             Err(NoOwner { .. }) if GATE_OPEN => Ok(Launch::default()),
             pass => pass.map_err(|e| e.to_string()),
-        });
+        }
+    });
     (
         accounts.selected,
         accounts.offline_selected,
