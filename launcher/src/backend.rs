@@ -1,4 +1,4 @@
-//! Everything that is not UI: GitHub, installs, resource preparation, the game's processes and
+﻿//! Everything that is not UI: GitHub, installs, resource preparation, the game's processes and
 //! updates. The GUI, the CLI and the MCP server all go through this module. Functions here
 //! block; the GUI runs them on threads and reads their messages.
 use crate::download_retry::Failure as DownloadFailure;
@@ -1522,30 +1522,23 @@ fn install_release(release: &Release, progress: impl Fn(f32)) -> Result<(), Stri
             &[("tag", tag)],
         )
         .to_string()
-    })?;
-    let sha256 = match &release.nightly {
-        // Signed for its own version (SHA256SUMS.v2.sig), which its title names and it installs as;
-        // served under its own GitHub tag. A title that doesn't parse strictly is refused: nothing
-        // signs GitHub's publication time.
-        Some(github_tag) => {
-            let version = horizon_release_sign::nightly_title_version(&release.name)
-                .filter(|v| *v == release.tag)
-                .ok_or_else(|| {
-                    crate::i18n::trf(
-                        "This Nightly's title ({title}) doesn't name its date and commit as Horizon \
-                         signs them, so it can't be checked: it was not installed.",
-                        &[("title", &format!("{:?}", release.name))],
-                    )
-                })?;
-            crate::signed::nightly_digest(
-                github_tag,
-                &version,
-                asset,
-                &horizon_release_sign::trusted_keys(),
-                fetch_small,
-            )?
+    };
+    let snapshot = crate::dist::snapshot()?;
+    let (listed, releases) = (
+        release.nightly.as_deref().unwrap_or(tag),
+        snapshot.releases()?,
+    );
+    let pinned = match releases.tag(listed) {
+        Some(entry) => {
+            let name = listed_asset(entry, asset, fallback).ok_or_else(no_build)?;
+            listed_file(&releases.bases, entry, name)?
         }
-        None if is_game_tag(tag) => signed_digest(REPO, tag, asset)?,
+        None if release_selection::is_snapshot(listed) => release_selection::by_name(
+            &releases.bases,
+            &snapshot.roles.releases,
+            listed,
+            (asset.ok_or_else(no_build)?, fallback),
+        )?,
         None => return Err(format!("{tag} is not a Horizon release.")),
     };
     install_as(
