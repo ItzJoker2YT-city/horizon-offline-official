@@ -19,6 +19,8 @@ pub mod export;
 #[cfg(unix)]
 pub mod game_app;
 pub mod game_log;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod github;
 pub mod game_shader_api;
 pub mod github_mods;
 pub mod heads;
@@ -63,6 +65,8 @@ pub mod servers;
 pub mod setup_args;
 pub mod shop;
 pub mod shortcut;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod signed;
 pub mod sources;
 pub mod tailscale;
 pub mod telemetry;
