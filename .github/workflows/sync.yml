@@ -102,6 +102,15 @@ jobs:
           # Full history: the offline flavor is cherry-picked with each commit's
           # parent along, and the push reuses our history instead of growing a new one.
           fetch-depth: 0
+      # The settle-v3 gate type-checks the whole workspace on Linux, whose cfg-only
+      # failures other runners cannot see; audio is among them (alsa-sys: the game
+      # crate's dependency). Without the system library its build script fails with
+      # "The system library `alsa` ... was not found" and the sync stops (the
+      # launcher@0.2.57+ lesson).
+      - name: Linux libraries the game links to
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: The official sources with the offline patch re-applied
