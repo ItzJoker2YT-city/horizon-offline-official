@@ -1,8 +1,8 @@
 //! NBT paths (`NbtPathArgument`): `foo.bar[0]`, `[]`, `list[{id:1}]`,
 //! `{root:match}`, with get, set, insert and remove on a tag tree, and the
 //! partial NBT comparison (`NbtUtils.compareNbt`) selectors and conditions use.
-pub use horizon_world::nbt::compare_nbt;
-use horizon_world::nbt::{Compound, JavaString, Tag, parse_snbt};
+pub use horizon_core::nbt::compare_nbt;
+use horizon_core::nbt::{Compound, JavaString, Tag, parse_snbt};
 
 /// An error carrying the translation key and its arguments.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,15 +73,43 @@ pub fn int_value(t: &Tag) -> Option<i32> {
         _ => return None,
     })
 }
-/// `FloatTag.longValue` truncates; `DoubleTag.longValue` floors before narrowing.
-fn long_value(t: &Tag) -> Option<i64> {
+/// `NumericTag.byteValue` (26.4): integral tags keep their low byte, while
+/// float/double tags floor to a long and saturate into the byte range
+/// (`SignedBytes.saturatedCast`).
+pub fn byte_value(t: &Tag) -> Option<i8> {
+    Some(match t {
+        Tag::Byte(v) => *v,
+        Tag::Short(v) => *v as i8,
+        Tag::Int(v) => *v as i8,
+        Tag::Long(v) => *v as i8,
+        Tag::Float(v) => (f64::from(f32::from_bits(*v)).floor() as i64).clamp(-128, 127) as i8,
+        Tag::Double(v) => (f64::from_bits(*v).floor() as i64).clamp(-128, 127) as i8,
+        _ => return None,
+    })
+}
+/// `NumericTag.shortValue` (26.4): integral tags keep their low bits, while
+/// float/double tags floor to a long and saturate into the short range
+/// (`Shorts.saturatedCast`).
+pub fn short_value(t: &Tag) -> Option<i16> {
+    Some(match t {
+        Tag::Byte(v) => i16::from(*v),
+        Tag::Short(v) => *v,
+        Tag::Int(v) => *v as i16,
+        Tag::Long(v) => *v as i16,
+        Tag::Float(v) => (f64::from(f32::from_bits(*v)).floor() as i64).clamp(-32768, 32767) as i16,
+        Tag::Double(v) => (f64::from_bits(*v).floor() as i64).clamp(-32768, 32767) as i16,
+        _ => return None,
+    })
+}
+/// `NumericTag.longValue` (26.4): integral tags widen, while float and double
+/// tags floor to a long before narrowing.
+pub fn long_value(t: &Tag) -> Option<i64> {
     Some(match t {
         Tag::Byte(v) => i64::from(*v),
         Tag::Short(v) => i64::from(*v),
         Tag::Int(v) => i64::from(*v),
         Tag::Long(v) => *v,
-        // FloatTag.longValue truncates; DoubleTag.longValue floors first.
-        Tag::Float(v) => f32::from_bits(*v) as i64,
+        Tag::Float(v) => f32::from_bits(*v).floor() as i64,
         Tag::Double(v) => f64::from_bits(*v).floor() as i64,
         _ => return None,
     })
@@ -115,8 +143,10 @@ fn with_elements<R>(tag: &mut Tag, f: impl FnOnce(&mut Vec<Tag>, ElementKind) ->
             let mut v = elements(tag)?;
             let r = f(&mut v, ElementKind::NumericArray);
             match tag {
-                // Float/double byteValue uses intValue's floor, then narrows.
-                Tag::ByteArray(a) => *a = v.iter().filter_map(int_value).map(|n| n as u8).collect(),
+                // ByteArrayTag uses NumericTag.byteValue (floats saturate).
+                Tag::ByteArray(a) => {
+                    *a = v.iter().filter_map(byte_value).map(|n| n as u8).collect()
+                }
                 Tag::IntArray(a) => *a = v.iter().filter_map(int_value).collect(),
                 Tag::LongArray(a) => *a = v.iter().filter_map(long_value).collect(),
                 _ => {}
@@ -341,7 +371,9 @@ impl NbtPath {
         if let Some(e) = error {
             return Err(e);
         }
-        if !found {
+        // getOrCreateParents rejects missing parents, but getOrCreate can
+        // return an empty selection at the final node (zero changes).
+        if !found && from + 1 < self.nodes.len() {
             return Err(self.not_found(from));
         }
         Ok(())
@@ -1035,9 +1067,9 @@ mod tests {
             (
                 "{v:[L;1L,2L]}",
                 "-3.5f",
-                "{v:[L;1L,-3L,2L]}",
-                "{v:[L;-3L,2L]}",
-                "{v:[L;-3L,-3L]}",
+                "{v:[L;1L,-4L,2L]}",
+                "{v:[L;-4L,2L]}",
+                "{v:[L;-4L,-4L]}",
             ),
             (
                 "{v:[L;1L,2L]}",
@@ -1062,6 +1094,51 @@ mod tests {
             let mut root = tag(initial);
             assert_eq!(path("v[]").set(&mut root, &value).unwrap(), 2);
             assert_eq!(root, tag(all));
+        }
+    }
+
+    #[test]
+    fn byte_arrays_saturate_float_writes_and_wrap_integers() {
+        // ByteArrayTag.setTag/addTag use NumericTag.byteValue: floats/doubles
+        // floor and saturate into [-128, 127], integral tags keep their low byte.
+        for (initial, value, indexed, all, inserted) in [
+            (
+                "{v:[B;1b,2b]}",
+                "256.0d",
+                "{v:[B;127b,2b]}",
+                "{v:[B;127b,127b]}",
+                "{v:[B;1b,127b,2b]}",
+            ),
+            (
+                "{v:[B;1b,2b]}",
+                "-300.5f",
+                "{v:[B;-128b,2b]}",
+                "{v:[B;-128b,-128b]}",
+                "{v:[B;1b,-128b,2b]}",
+            ),
+            (
+                "{v:[B;1b,2b]}",
+                "258",
+                "{v:[B;2b,2b]}",
+                "{v:[B;2b,2b]}",
+                "{v:[B;1b,2b,2b]}",
+            ),
+        ] {
+            let value = tag(value);
+            let mut root = tag(initial);
+            assert_eq!(path("v[0]").set(&mut root, &value).unwrap(), 1);
+            assert_eq!(root, tag(indexed), "set v[0] to {value:?}");
+            let mut root = tag(initial);
+            assert_eq!(path("v[]").set(&mut root, &value).unwrap(), 2);
+            assert_eq!(root, tag(all), "set v[] to {value:?}");
+            let mut root = tag(initial);
+            assert_eq!(
+                path("v")
+                    .insert(1, &mut root, std::slice::from_ref(&value))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(root, tag(inserted), "insert {value:?}");
         }
     }
 

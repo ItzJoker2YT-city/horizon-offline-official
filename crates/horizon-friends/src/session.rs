@@ -35,6 +35,9 @@ enum Control {
     Path { direct: bool },
 }
 
+/// Streams of the direct race a session authenticates, at most.
+const MAX_RACE_STREAMS: usize = 16;
+
 fn send(w: &mut SecureWriter<TcpStream>, c: &Control) -> io::Result<()> {
     w.write_control(&serde_json::to_vec(c).map_err(io::Error::other)?)
 }
@@ -65,7 +68,7 @@ pub(crate) struct Established {
 pub(crate) type Listen<'a> = Box<dyn FnOnce(Sender<TcpStream>, Instant, Arc<AtomicBool>) + 'a>;
 
 /// Settle a session on the relayed stream `relay` (already protected) or a
-/// direct one.
+/// direct one. `loopback`: the relay is on this machine, so the other end may be too.
 pub(crate) fn settle(
     relay: Secure,
     key: &Key,
@@ -73,6 +76,7 @@ pub(crate) fn settle(
     mode: PathMode,
     session: u64,
     direct_port: Option<u16>,
+    loopback: bool,
     candidates: Vec<SocketAddr>,
     listen: Listen<'_>,
 ) -> io::Result<Established> {
@@ -101,6 +105,7 @@ pub(crate) fn settle(
     let theirs: Vec<SocketAddr> = theirs
         .iter()
         .filter_map(|a| a.parse().ok())
+        .filter(|a: &SocketAddr| direct::dialable(a.ip(), loopback))
         .take(16)
         .collect();
     let stop = Arc::new(AtomicBool::new(false));
@@ -114,12 +119,16 @@ pub(crate) fn settle(
         let _ = std::thread::Builder::new()
             .name("horizon-friends-auth".into())
             .spawn(move || {
-                for raw in raw_rx {
+                // A few streams a session, each with one deadline for all of its handshake: whoever
+                // knows a live session id could otherwise open stream after stream to the direct
+                // port and drip bytes, a thread for each.
+                for raw in raw_rx.into_iter().take(MAX_RACE_STREAMS) {
                     let (key, atx) = (key.clone(), atx.clone());
                     let _ = std::thread::Builder::new()
                         .name("horizon-friends-auth".into())
                         .spawn(move || {
-                            let Ok(_) = raw.set_read_timeout(Some(Duration::from_secs(6))) else {
+                            let Ok(_deadline) = crate::deadline(&raw, Duration::from_secs(6))
+                            else {
                                 return;
                             };
                             let Ok(mut s) = secure(raw, &key, role) else {

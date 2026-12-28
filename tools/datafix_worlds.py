@@ -2,17 +2,18 @@
 """Make sample worlds with older vanilla servers, for the DataFixer harness.
 
 For each listed version, the official server jar (cached under
-.local/datafix/servers/VERSION/server.jar, beside the shared vanilla data) generates a default world around spawn,
+.local/datafix/servers/VERSION/server.jar, in the private writable root) generates a default world around spawn,
 gets a scene of block entities, entities and items in that version's own save
 format (tools/datafix_scene.py), and a bot player joins (with its inventory filled)
-so that player data exists. The saved world is kept in datafix/worlds/VERSION beside the shared vanilla data
-(.local/datafix in a plain checkout), where every worktree finds it.
+so that player data exists. The saved world is kept in datafix/worlds/VERSION in the private writable root
+(default .local/datafix; override with HORIZON_DATAFIX_ROOT).
 
   datafix_worlds.py [--force] [VERSION...]      (default: every version below)
 """
 import argparse
 import hashlib
 import json
+import os
 import queue
 import re
 import shutil
@@ -20,34 +21,64 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+# Include the lazy imports used only by older scenes and the spawn decoder.
+RECIPE_FILES = (
+    'tools/datafix_worlds.py', 'tools/datafix_scene.py', 'tools/datafix_scene_12.py', 'tools/datafix_scene_old.py',
+    'tools/anvil_dump.py', 'tools/modified_utf8.py', 'tools/lab.py', 'tools/datafix_paths.py', 'tools/file_lock.py',
+    'research-lock.json',
+)
+
+
+def recipe():
+    digest = hashlib.sha256()
+    for name in RECIPE_FILES:
+        digest.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+# Pin the sources before loading the scenes and runtime pins. An edit on disk
+# won't update Python's imported modules, even between two builds in this process.
+INITIAL_RECIPE = recipe()
+
+
+def check_recipe():
+    if recipe() != INITIAL_RECIPE:
+        raise ValueError('datafix generator changed during this run, restart it')
+
+
+_saved_path = sys.path[:]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import datafix_scene as scene  # noqa: E402
 import datafix_scene_12 as scene12  # noqa: E402
 import lab  # noqa: E402
+import datafix_paths  # noqa: E402
+import file_lock  # noqa: E402
+sys.path[:] = _saved_path  # importing must not leave tools/ shadowing unittest discovery
 
-ROOT = Path(__file__).resolve().parent.parent
-LOCAL = ROOT / '.local' / 'datafix'
-# Old server jars and their worlds are inputs, not outputs: keep them beside the
-# vanilla data, which parallel worktrees share (.local/minecraft links there).
-SHARED = (ROOT / '.local' / 'minecraft').resolve().parent / 'datafix'
-# Worlds saved before 1.17 are only read by branches that carry the fixes for them: until those are
-# integrated they stay in the worktree's own .local, not in the folder every worktree's harness reads.
+writable_root = datafix_paths.writable_root
+
+LOCAL = writable_root()
 LEGACY = {'1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.5'}
 
 
 def worlds_dir(name):
-    return LOCAL / 'worlds-pre-1.17' if name.split('-')[0] in LEGACY else SHARED / 'worlds'
+    return LOCAL / 'worlds-pre-1.17' if name.split('-')[0] in LEGACY else LOCAL / 'worlds'
 
 
 VERSIONS = ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.5', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.5', '1.20.6', '1.21.1',
-            '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.10', '1.21.11', '26.1', '26.1.2', '26.2']
+            '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.10', '1.21.11', '26.1', '26.1.2', '26.2', '26.3', '26.4']
 # Extra worlds of one version with another world type, for the level.dat generator settings:
 # name -> (version, server.properties). They get no scene, only a joined player.
 VARIANTS = {
@@ -63,39 +94,61 @@ VARIANTS = {
                                  '{"chunk_generator":{"type":"minecraft:surface"},"biome_source":{"type":"minecraft:fixed","options":'
                                  '{"biomes":["minecraft:desert"]}}}'}),
 }
+# The standalone generator also makes the flat save when asked for 1.12.2.
+MADE_WITH = {'1.12.2-flat': '1.12.2'}
+WORLDS = sorted([*VERSIONS, *VARIANTS, *MADE_WITH])
 MANIFEST = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
 LOCK = json.loads((ROOT / 'research-lock.json').read_text())['java_runtimes']
 BOT = 'Upgrader'
 UUID_BASE = 0x6000
+LEGACY_ORIGIN = scene12.BX, scene12.BZ
+
+
+@contextmanager
+def locked(key):
+    directory = LOCAL / 'locks'
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / (key + '.lock')).open('a') as handle:
+        file_lock.lock(handle)
+        yield
+
+
+def publish(path, data):
+    partial = path.with_name(path.name + '.partial')
+    partial.write_bytes(data)
+    partial.replace(path)
+
+
+@cache
+def manifest():
+    return {entry['id']: entry for entry in json.load(urllib.request.urlopen(MANIFEST))['versions']}
+
+
+def download(path, entry):
+    with locked('download-' + path.parent.name + '-' + path.name):
+        if path.is_file() and lab.digest(path, 'sha1') == entry['sha1']:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = urllib.request.urlopen(entry['url']).read()
+        if hashlib.sha1(data).hexdigest() != entry['sha1']:
+            sys.exit(f'{path}: checksum mismatch')
+        publish(path, data)
 
 
 def version_meta(version):
-    path = SHARED / 'servers' / version / 'version.json'
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        manifest = json.load(urllib.request.urlopen(MANIFEST))
-        entry = next(v for v in manifest['versions'] if v['id'] == version)
-        data = urllib.request.urlopen(entry['url']).read()
-        if hashlib.sha1(data).hexdigest() != entry['sha1']:
-            sys.exit(f'{version}: version metadata checksum mismatch')
-        path.write_bytes(data)
+    path = LOCAL / 'servers' / version / 'version.json'
+    download(path, manifest()[version])
     return json.loads(path.read_text())
 
 
 def server_jar(version):
     """The server jar, its DataVersion (None before 1.9: no DataVersion) and protocol."""
-    path = SHARED / 'servers' / version / 'server.jar'
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        download = version_meta(version)['downloads']['server']
-        data = urllib.request.urlopen(download['url']).read()
-        if hashlib.sha1(data).hexdigest() != download['sha1']:
-            sys.exit(f'{version}: server.jar checksum mismatch')
-        path.write_bytes(data)
-    jar = zipfile.ZipFile(path)
-    if 'version.json' in jar.namelist():
-        info = json.loads(jar.read('version.json'))
-        return path, info['world_version'], info['protocol_version']
+    path = LOCAL / 'servers' / version / 'server.jar'
+    download(path, version_meta(version)['downloads']['server'])
+    with zipfile.ZipFile(path) as jar:
+        if 'version.json' in jar.namelist():
+            info = json.loads(jar.read('version.json'))
+            return path, info['world_version'], info['protocol_version']
     return path, OLD_VERSIONS[version][0], OLD_VERSIONS[version][1]
 
 
@@ -115,7 +168,7 @@ def platform():
 
 def java(version):
     """The java executable for a server version: Mojang's runtime of the version's
-    component (pinned in research-lock.json), installed beside the shared data."""
+    component (pinned in research-lock.json), installed in the private writable root."""
     meta = version_meta(version)
     component = meta.get('javaVersion', {}).get('component', 'jre-legacy')
     if component in ('java-runtime-delta', 'java-runtime-epsilon'):
@@ -124,11 +177,16 @@ def java(version):
     if component not in runtimes:
         component = 'java-runtime-gamma'
     pin = runtimes[component]
-    home = SHARED / 'java' / f'{component}-{platform()}'
-    stamp = home / '.complete'
-    if not stamp.exists() or stamp.read_text() != pin['manifest_sha1']:
-        install_runtime(pin, home)
-        stamp.write_text(pin['manifest_sha1'])
+    home = LOCAL / 'java' / f'{component}-{platform()}-{pin["manifest_sha1"]}'
+    # One 16-download pool at a time. Never replace a runtime a server is using.
+    with locked('runtime'):
+        if not home.exists():
+            partial = home.with_name(home.name + '.partial')
+            install_runtime(pin, partial)
+            (partial / '.complete').write_text(pin['manifest_sha1'])
+            partial.rename(home)
+        if (home / '.complete').read_text() != pin['manifest_sha1']:
+            raise ValueError(f'{home}: incomplete Java runtime')
     exe = next(home.glob('**/bin/java'))
     return str(exe)
 
@@ -137,8 +195,9 @@ def install_runtime(pin, home):
     data = urllib.request.urlopen(pin['manifest_url']).read()
     if hashlib.sha1(data).hexdigest() != pin['manifest_sha1']:
         sys.exit(f'{pin["manifest_url"]}: checksum mismatch')
-    shutil.rmtree(home, ignore_errors=True)
-    links = []
+    if home.exists():
+        shutil.rmtree(home)
+    links, files = [], []
     for name, entry in sorted(json.loads(data)['files'].items()):
         target = home / name
         if entry['type'] == 'directory':
@@ -146,14 +205,20 @@ def install_runtime(pin, home):
         elif entry['type'] == 'link':
             links.append((target, entry['target']))
         else:
-            raw = entry['downloads']['raw']
-            body = urllib.request.urlopen(raw['url']).read()
-            if hashlib.sha1(body).hexdigest() != raw['sha1']:
-                sys.exit(f'{name}: checksum mismatch')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(body)
-            if entry.get('executable'):
-                target.chmod(0o755)
+            files.append((name, target, entry))
+
+    def fetch(file):
+        name, target, entry = file
+        raw = entry['downloads']['raw']
+        body = urllib.request.urlopen(raw['url']).read()
+        if hashlib.sha1(body).hexdigest() != raw['sha1']:
+            raise SystemExit(f'{name}: checksum mismatch')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        if entry.get('executable'):
+            target.chmod(0o755)
+    with ThreadPoolExecutor(max_workers=16) as pool:  # hundreds of small files: minutes one after the other
+        list(pool.map(fetch, files))
     for target, to in links:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(to)
@@ -164,9 +229,12 @@ class Server:
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory
         (directory / 'eula.txt').write_text('eula=true\n')
-        props = {'server-port': port, 'online-mode': 'false', 'level-name': 'world', 'level-seed': '4242',
+        props = {'server-ip': '127.0.0.1', 'server-port': port, 'online-mode': 'false',
+                 'level-name': 'world', 'level-seed': '4242',
                  'view-distance': '4', 'simulation-distance': '4', 'spawn-protection': '0', 'sync-chunk-writes': 'true',
-                 'enable-rcon': 'false', 'enable-query': 'false', 'max-tick-time': '-1'}
+                 'enable-rcon': 'false', 'enable-query': 'false', 'max-tick-time': '-1',
+                 # 26.3 turned the whitelist on by default, which refuses the bot; older servers ignore the key.
+                 'white-list': 'false'}
         if packs:
             props['initial-enabled-packs'] = ','.join(['vanilla', *packs])
         props.update(props_override or {})
@@ -209,17 +277,27 @@ class Server:
         return [re.sub(r'^\[[0-9:]+\] \[[^\]]*\]: ', '', l) for l in out[:-1]]
 
     def stop(self):
+        if self.process.stdin.closed:  # scene12.populate already killed and reaped it after save-all
+            return
         try:
             self.process.stdin.write('stop\n')
             self.process.stdin.flush()
-            self.process.wait(120)
+            status = self.process.wait(120)
         except Exception:
             self.process.kill()
+            self.process.wait()
+            raise
+        if status:
+            raise RuntimeError(f'server stopped with exit {status}')
 
 
 def failed(lines):
-    return [l for l in lines if re.search(r'(Unknown|Expected|Incorrect|Invalid|Could not|Unable|Failed|That block|'
-                                          r'error|Malformed|Can\'t)', l, re.I)]
+    # Vanilla's overload warning ("Can't keep up! Is the server overloaded?") is
+    # asynchronous log noise on slow hosts, not a failed scene command; the
+    # legacy builder excludes it the same way (datafix_scene_12.FINE).
+    return [l for l in lines if "can't keep up" not in l.lower()
+            and re.search(r'(Unknown|Expected|Incorrect|Invalid|Could not|Unable|Failed|That block|'
+                          r'error|Malformed|Can\'t)', l, re.I)]
 
 
 # ------------------------------------------------------------------ minimal bot
@@ -249,18 +327,35 @@ class Bot:
             self.send(0, mcstring(name) + b'\x01' + lab.offline_uuid(name).bytes)
         else:
             self.send(0, mcstring(name) + lab.offline_uuid(name).bytes)
+        self.finish_login()
+        if protocol >= 764:
+            self.configure()
+        threading.Thread(target=self.idle, daemon=True).start()
+
+    def finish_login(self):
+        pending = None
         while True:
             pid, data = self.receive()
             if pid == 3:
-                self.threshold = lab.parse_varint(data, 0)[1]
+                threshold = lab.parse_varint(data, 0)[1]
+                if self.protocol >= 778:
+                    # 26.4 stages the threshold until the server applies the
+                    # compression option. The acknowledgment itself is unframed.
+                    pending = threshold
+                else:
+                    self.threshold = threshold
+            elif pid == 6 and self.protocol >= 778:  # apply options
+                self.send(5)
+                if data[0] & 2 and pending is not None:
+                    self.threshold = pending
             elif pid == 2:
-                break
+                if self.protocol >= 764:
+                    self.send(3)  # login acknowledged -> configuration
+                if self.protocol >= 778 and data[-1] & 2 and pending is not None:
+                    self.threshold = pending
+                return
             elif pid == 0:
                 raise RuntimeError(f'login refused: {data!r}')
-        if protocol >= 764:
-            self.send(3)  # login acknowledged -> configuration
-            self.configure()
-        threading.Thread(target=self.idle, daemon=True).start()
 
     def configure(self):
         old = self.protocol < 766  # 1.20.2 - 1.20.4 packet ids
@@ -287,7 +382,7 @@ class Bot:
                 return False
             pos, n = lab.parse_varint(data, pos)
             return data[pos:pos + n] == b'minecraft'
-        except IndexError:
+        except (IndexError, ValueError):
             return False
 
     def idle(self):
@@ -322,6 +417,8 @@ class Bot:
             shift += 7
             if not b & 0x80:
                 return value
+            if shift >= 35:  # five 7-bit groups: VarInt.read throws on a sixth
+                raise ValueError('VarInt too big')
 
     def send(self, packet_id, payload=b''):
         body = lab.varint(packet_id) + payload
@@ -382,17 +479,21 @@ def build_scene(server, run, Bot, port, protocol, props, era, data_version):
     return bot
 
 
-def build(name, force=False):
+def build(name):
+    # Older protocols probe the spawn and the available items into module
+    # globals. 1.12.2 relies on the defaults; build_flat sets its own origin.
+    scene12.VALID_ITEMS = None
+    scene12.set_origin(*LEGACY_ORIGIN)
+    if name == '1.12.2-flat':
+        return scene12.build_flat(sys.modules[__name__], force=True)
     version, props = VARIANTS.get(name, (name, None))
     jar, data_version, protocol = server_jar(version)
     data_version = data_version or 0   # 1.8 saves have no DataVersion
     target = worlds_dir(name) / name
-    if target.exists() and not force:
-        print(f'{version}: kept {target}')
-        return []
     era = scene.era(data_version)
     work = LOCAL / 'gen' / name
-    shutil.rmtree(work, ignore_errors=True)
+    if work.exists():
+        shutil.rmtree(work)
     port = lab.free_port()
     server = Server(work, jar, port, scene.experiments(data_version), java(version), props)
     problems = []
@@ -404,13 +505,15 @@ def build(name, force=False):
             problems.append((command[:160], bad[:2]))
         return out
 
-    if data_version < 1631 and not props:   # 1.12 and older: tools/datafix_scene_12.py builds the scene and saves the world itself
-        bot = scene12.populate(server, Bot, port, protocol, BOT, problems)
-    else:
-        bot = build_scene(server, run, Bot, port, protocol, props, era, data_version)
-    bot.leave()
-    time.sleep(2)
-    server.stop()
+    try:
+        if data_version < 1631 and not props:   # 1.12 and older: tools/datafix_scene_12.py builds the scene and saves the world itself
+            bot = scene12.populate(server, Bot, port, protocol, BOT, problems)
+        else:
+            bot = build_scene(server, run, Bot, port, protocol, props, era, data_version)
+        bot.leave()
+        time.sleep(2)
+    finally:
+        server.stop()
     if data_version < 1631 and not props:
         scene12.fixtures(work / 'world')   # the few statistics a passive bot cannot cause, written by hand
     # Copy aside, then rename: an interrupted copy must not look like a finished world.
@@ -428,15 +531,99 @@ def build(name, force=False):
     return problems
 
 
+def source_digest(world):
+    """Include every file, even metadata and files ignored by the upgrade comparison."""
+    def fail(error):
+        raise error
+
+    if world.is_symlink() or not all((world / name).is_file() for name in ('level.dat', 'datafix-source.json')):
+        raise ValueError(f'{world}: incomplete datafix source')
+    digest = hashlib.sha256()
+    for root, dirs, files in os.walk(world, onerror=fail):
+        dirs.sort()
+        for name in [*dirs, *sorted(files)]:
+            path = Path(root) / name
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise ValueError(f'{path}: link or special file in datafix source')
+            digest.update(os.fsencode(path.relative_to(world)) + b'\0')
+            digest.update(b'D' if path.is_dir() else b'F' + bytes.fromhex(lab.digest(path, 'sha256')))
+    return digest.hexdigest()
+
+
+def prepared_source(name, stamp, force):
+    """Called under the source lock. The receipt lives outside the vanilla input."""
+    world = worlds_dir(name) / name
+    prefix = f'{name}:{INITIAL_RECIPE}:'.encode()
+    if world.exists():
+        saved = stamp.read_bytes() if stamp.is_file() else b''
+        if saved.startswith(prefix):
+            if not force:
+                return world, saved[len(prefix):].decode('ascii')
+        else:
+            # An old recipe, an unstamped save, a rejected build (pending stamp)
+            # or a stop between rename and stamp. Keep it outside discovery and
+            # the hosted oracle archive (gen is disposable there) — also on a
+            # forced retry, which must not delete the rejected save.
+            scratch = LOCAL / 'gen'
+            scratch.mkdir(exist_ok=True)
+            backup = Path(tempfile.mkdtemp(prefix='unverified-', dir=scratch)) / name
+            world.rename(backup)
+            print(f'{name}: kept unverified source at {backup}')
+    # Even outside WORLDS a failed replacement must remain recognizable as
+    # generated. Only a genuinely hand-supplied save has no receipt.
+    publish(stamp, b'pending')
+    problems = build(name)  # both builders rename a complete .partial tree into place
+    if problems:
+        # A failed scene command means missing content: never stamp such a
+        # world valid. The stamp stays pending, so the next attempt keeps
+        # this save aside as unverified (its datafix-source.json lists the
+        # problems) and rebuilds instead of reusing it.
+        raise ValueError(f'{name}: scene generation reported {len(problems)} problem(s), '
+                         f'refusing to stamp the world valid: {problems[0]!r}')
+    expected = source_digest(world)
+    check_recipe()
+    publish(stamp, prefix + expected.encode())
+    return world, expected
+
+
+@contextmanager
+def source(name, force=False, generate=False):
+    """Pin one save through both upgrades. The standalone generator takes the same lock."""
+    if not name or Path(name).name != name or name == '..' or name.endswith('.partial'):
+        raise ValueError(f'invalid datafix source name: {name!r}')
+    with locked('source-' + name):
+        check_recipe()
+        stamp = LOCAL / 'locks' / (name + '.sha256')
+        if generate or name in WORLDS or stamp.exists():
+            world, before = prepared_source(name, stamp, force)
+            if source_digest(world) != before:
+                raise ValueError(f'{world}: damaged datafix source, run tools/datafix_worlds.py --force {name}')
+        else:
+            # Additional worlds supplied by hand have no generator.
+            legacy = LOCAL / 'worlds-pre-1.17' / name
+            world = legacy if legacy.is_dir() else LOCAL / 'worlds' / name
+            if not world.is_dir():
+                raise SystemExit(f'no generated source world or generator for {name}')
+            before = source_digest(world)
+        check_recipe()
+        try:
+            yield world
+        finally:
+            if source_digest(world) != before:
+                raise ValueError(f'{world}: datafix source changed during upgrade')
+            check_recipe()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('versions', nargs='*')
     p.add_argument('--force', action='store_true')
     args = p.parse_args()
     for version in args.versions or [*VERSIONS, *VARIANTS]:
-        build(version, args.force)
-        if version == '1.12.2':
-            scene12.build_flat(sys.modules[__name__], args.force)   # and the flat world 1.12.2-flat
+        for name in (version, *(also for also, by in MADE_WITH.items() if by == version)):
+            with source(name, args.force, generate=True):
+                pass
+            print(f'{name}: ready')
 
 
 if __name__ == '__main__':

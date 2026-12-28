@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-off: fills in `owner_ids` for the registry's entries that predate them (crates/horizon-mods, `Entry`).
+"""One-off: fills in `owner_ids` for the registry's entries that predate them (crates/horizon-mod-package, `Entry`).
 
     registry_backfill_owner_ids.py <registry checkout>           shows what it would write (changes nothing)
     registry_backfill_owner_ids.py <registry checkout> --write   writes `owner_ids = [...]` into mods/<id>.toml
@@ -84,7 +84,12 @@ def plan(text: str, log: str, resolve) -> tuple[list[int] | None, list[str]]:
             problems.append(f"@{login}: GitHub has no such user now (deleted or renamed)")
             continue
         seen = recorded.get(login.lower(), set())
-        if seen and user["id"] not in seen:
+        if not seen:
+            # Nothing says the account holding the login now is the one that owned the entry.
+            problems.append(f"@{login} is account {user['id']} now, but the form recorded no ID for that login: "
+                            "confirm it by hand")
+            continue
+        if user["id"] not in seen:
             problems.append(f"@{login} is account {user['id']} now, but the form recorded {sorted(seen)} for that "
                             "login: a rename or a reclaimed login; decide by hand")
             continue

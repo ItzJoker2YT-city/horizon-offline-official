@@ -1,5 +1,5 @@
 //! Original pack-to-pixel controls of terrain's visibility input, with no external fixture.
-use super::PackAtlas;
+use super::{Face, PackAtlas, TerrainInput};
 use crate::gfx::{section_instance, section_visibility};
 use crate::mesher::TerrainVertex;
 use std::{
@@ -17,16 +17,15 @@ impl Drop for ProbePack {
 
 #[test]
 fn terrain_fade_reaches_pack_pixels_through_real_instances() {
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            eprintln!("SKIP terrain fade GPU control: no adapter: {error}");
-            return;
-        }
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
     };
     eprintln!("terrain fade adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+    else {
+        return;
+    };
     let array = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -40,6 +39,7 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut atlas = PackAtlas::new(&device, &mut encoder, &[array], 1, 1, 2).unwrap();
@@ -49,12 +49,12 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
         std::env::temp_dir().join(format!("horizon-terrain-fade-{}", std::process::id())),
     );
     std::fs::create_dir_all(folder.0.join("shaders")).unwrap();
-    // The guard, initializer, varying and integer output are independent probe code.
+    // The initializer, varying and integer output are independent probe code. The program reads
+    // `mc_chunkFade` unguarded: Horizon defines no `IRIS_FEATURE_FADE_VARIABLE` (spec OQ-2).
     let vertex = "#version 330\nout vec4 observation;\n\
-        #ifdef IRIS_FEATURE_FADE_VARIABLE\nfloat first = mc_chunkFade;\n#endif\n\
-        void main() {\n#ifdef IRIS_FEATURE_FADE_VARIABLE\n\
+        float first = mc_chunkFade;\n\
+        void main() {\n\
         observation = vec4(mc_chunkFade, first, gl_Color.a, gl_MultiTexCoord0.x);\n\
-        #else\nobservation = vec4(1.0, 1.0, gl_Color.a, gl_MultiTexCoord0.x);\n#endif\n\
         gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n}";
     let fragment = "#version 330\nin vec4 observation;\nlayout(location = 0) out uvec4 pixel;\n\
         void main() { pixel = floatBitsToUint(observation); }";
@@ -122,10 +122,14 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
                     &properties,
                     &macros,
                     &horizon_shaders::GameInputs {
-                        terrain: Some(atlas.terrain_inputs(flat)),
+                        terrain: Some(atlas.terrain_inputs(if flat {
+                            TerrainInput::Flat
+                        } else {
+                            TerrainInput::Attributes
+                        })),
                         terrain_geometry: geometry.then(|| horizon_shaders::GeometryInputs {
-                            inputs: atlas.terrain_inputs(true),
-                            pull: super::PULL.to_owned(),
+                            inputs: atlas.terrain_inputs(TerrainInput::Flat),
+                            pull: String::new(),
                             index: "@".to_owned(),
                         }),
                         ..Default::default()
@@ -159,7 +163,8 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
                             origin,
                             0x80ffffff,
                         );
-                        let fade = if requested { expected } else { 1.0 };
+                        // The fade reaches the program whether the pack requested it or not.
+                        let fade = expected;
                         let expected = [
                             fade,
                             if geometry { 0.8125 } else { fade },
@@ -187,15 +192,10 @@ fn terrain_fade_reaches_pack_pixels_through_real_instances() {
 /// read by a pack's terrain program, flat or instanced.
 #[test]
 fn terrain_tier_reaches_pack_pixels() {
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            eprintln!("SKIP terrain tier GPU control: no adapter: {error}");
-            return;
-        }
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+        return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let array = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -209,6 +209,7 @@ fn terrain_tier_reaches_pack_pixels() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     let atlas = PackAtlas::new(&device, &mut encoder, &[array], 1, 1, 2).unwrap();
@@ -248,7 +249,11 @@ fn terrain_tier_reaches_pack_pixels() {
             &properties,
             &macros,
             &horizon_shaders::GameInputs {
-                terrain: Some(atlas.terrain_inputs(flat)),
+                terrain: Some(atlas.terrain_inputs(if flat {
+                    TerrainInput::Flat
+                } else {
+                    TerrainInput::Attributes
+                })),
                 ..Default::default()
             },
         );
@@ -307,9 +312,21 @@ fn sample(
         bytemuck::cast_slice(&vertices),
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
     );
-    let ids = buffer(bytemuck::bytes_of(&[0i32; 3]), wgpu::BufferUsages::STORAGE);
+    let attributes = (!flat).then(|| {
+        let face = Face::new(
+            &vertices.as_chunks::<4>().0[0],
+            Default::default(),
+            &[],
+            crate::mesher::UV_STEPS as u16,
+        );
+        buffer(bytemuck::bytes_of(&[face; 4]), wgpu::BufferUsages::VERTEX)
+    });
+    let ids = buffer(bytemuck::bytes_of(&[0u32; 2]), wgpu::BufferUsages::STORAGE);
     let rects = buffer(
-        bytemuck::cast_slice(&atlas.rects_table()),
+        bytemuck::cast_slice(&super::super::pack_post::terrain_tables(
+            &[],
+            &atlas.rects_table(),
+        )),
         wgpu::BufferUsages::STORAGE,
     );
     let binding = |n, storage| wgpu::BindGroupLayoutEntry {
@@ -326,8 +343,30 @@ fn sample(
         },
         count: None,
     };
+    let samplers: Vec<wgpu::BindGroupLayoutEntry> = (program.interface.samplers.iter())
+        .flat_map(|s| {
+            [
+                wgpu::BindGroupLayoutEntry {
+                    binding: s.binding,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: s.binding + 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ]
+        })
+        .collect();
     let entries = [
-        vec![binding(0, false)],
+        [vec![binding(0, false)], samplers].concat(),
         if flat {
             vec![binding(0, true), binding(1, true)]
         } else {
@@ -363,20 +402,55 @@ fn sample(
             vec![]
         },
     ];
+    // The program's samplers (water's boats' patches, `horizonWaterMask`): a 1x1 stand-in each,
+    // as the pack binds when there is none, its sampler beside it.
+    let stand_in = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default());
+    let nearest = device.create_sampler(&Default::default());
+    let samplers = &program.interface.samplers;
     let groups: Vec<_> = layouts
         .iter()
         .zip(bindings)
-        .map(|(layout, buffers)| {
+        .enumerate()
+        .map(|(group, (layout, buffers))| {
+            let mut entries: Vec<_> = buffers
+                .into_iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            if group == 0 {
+                for s in samplers {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: s.binding,
+                        resource: wgpu::BindingResource::TextureView(&stand_in),
+                    });
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: s.binding + 1,
+                        resource: wgpu::BindingResource::Sampler(&nearest),
+                    });
+                }
+            }
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout,
-                entries: &buffers
-                    .into_iter()
-                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                        binding,
-                        resource: buffer.as_entire_binding(),
-                    })
-                    .collect::<Vec<_>>(),
+                entries: &entries,
             })
         })
         .collect();
@@ -393,18 +467,11 @@ fn sample(
     };
     let vs = module(program.vertex.clone());
     let fs = module(program.fragment.clone());
-    let vertices = [
-        Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TerrainVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &crate::gfx::TERRAIN_ATTRIBUTES,
-        }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: 16,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![5 => Float32x4],
-        }),
-    ];
+    let input = if flat {
+        TerrainInput::Flat
+    } else {
+        TerrainInput::Attributes
+    };
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&layout),
@@ -412,7 +479,7 @@ fn sample(
             module: &vs,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            buffers: &vertices[..if flat { 1 } else { 2 }],
+            buffers: input.buffers(),
         },
         primitive: wgpu::PrimitiveState {
             topology: if geometry {
@@ -450,6 +517,7 @@ fn sample(
         format: wgpu::TextureFormat::Rgba32Uint,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let read = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -477,9 +545,10 @@ fn sample(
         for (n, group) in groups.iter().enumerate() {
             pass.set_bind_group(n as u32, group, &[]);
         }
-        pass.set_vertex_buffer(0, data.slice(..));
-        if !flat {
+        if let Some(attributes) = attributes {
+            pass.set_vertex_buffer(0, data.slice(..));
             pass.set_vertex_buffer(1, origins.slice(..));
+            pass.set_vertex_buffer(2, attributes.slice(..));
         }
         pass.draw(0..if geometry { 3 } else { 1 }, 0..1);
     }

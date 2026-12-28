@@ -29,6 +29,8 @@ pub struct GuestConfig {
     pub protocol: i32,
     pub game: String,
     pub path: PathMode,
+    /// Let a full invite name 127.0.0.1 too (tests with both ends on one machine).
+    pub loopback: bool,
 }
 
 /// Why joining failed, in words for the player.
@@ -114,18 +116,31 @@ pub fn join(config: &GuestConfig) -> Result<Tunnel, JoinError> {
     match crate::invite::parse_detailed(&config.code).map_err(JoinError::BadCode)? {
         Parsed::Short(code) => {
             let relay = config.relay.as_deref().ok_or(JoinError::NeedsRelay)?;
-            join_relay(config, relay, &code)
+            let relays = relay_addresses(relay)?;
+            join_relay(config, &relays, &code)
         }
-        Parsed::Long(invite) => {
+        Parsed::Long(mut invite) => {
+            invite
+                .endpoints
+                .retain(|e| direct::dialable(e.ip(), config.loopback));
             if config.path != PathMode::RelayOnly
                 && !invite.endpoints.is_empty()
-                && let Some(t) = join_direct(&invite)?
+                && let Some(t) = join_direct(
+                    &invite,
+                    invite.relay.is_some() && config.path != PathMode::DirectOnly,
+                )?
             {
                 return Ok(t);
             }
             match &invite.relay {
                 Some(r) if config.path != PathMode::DirectOnly => {
-                    join_relay(config, &r.address, &r.code)
+                    // The code names this relay, not the player's settings.
+                    let mut relays = relay_addresses(&r.address)?;
+                    relays.retain(|a| direct::dialable(a.ip(), config.loopback));
+                    if relays.is_empty() {
+                        return Err(JoinError::NotReachable);
+                    }
+                    join_relay(config, &relays, &r.code)
                 }
                 _ => Err(JoinError::NotReachable),
             }
@@ -133,9 +148,12 @@ pub fn join(config: &GuestConfig) -> Result<Tunnel, JoinError> {
     }
 }
 
-/// Dial every endpoint of the code; the first that answers as a Horizon
-/// host gets the handshake, the others are dropped before it.
-fn join_direct(invite: &Invite) -> Result<Option<Tunnel>, JoinError> {
+/// Dial every endpoint of the code; each that answers as a Horizon host gets the handshake in
+/// turn until one takes the code. Another host can answer first (a housemate's game at the same
+/// private address on the default port), so a failed handshake moves on rather than ending the
+/// join. None when no endpoint took it and `fallback` (the relay) is still to be tried; else the
+/// last failure.
+fn join_direct(invite: &Invite, fallback: bool) -> Result<Option<Tunnel>, JoinError> {
     let (tx, rx) = channel();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut session = [0u8; 8];
@@ -154,29 +172,46 @@ fn join_direct(invite: &Invite) -> Result<Option<Tunnel>, JoinError> {
             });
     }
     drop(tx);
-    let left = deadline.saturating_duration_since(Instant::now());
-    let Ok(mut stream) = rx.recv_timeout(left) else {
-        return Ok(None);
-    };
-    let key = crypto::exchange(&mut stream, &invite.secret_text(), "direct", session)
-        .map_err(|e| JoinError::Failed(e.to_string()))?;
-    let secure = session::secure(stream, &key, Role::Guest).map_err(|e| {
-        if crypto::is_wrong_code(&e) {
-            JoinError::WrongCode
-        } else {
-            JoinError::Failed(e.to_string())
+    let mut failure = None;
+    while let Ok(mut stream) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let key = match crypto::exchange(&mut stream, &invite.secret_text(), "direct", session) {
+            Ok(key) => key,
+            Err(e) => {
+                failure.get_or_insert(JoinError::Failed(e.to_string()));
+                continue;
+            }
+        };
+        match session::secure(stream, &key, Role::Guest) {
+            Ok(secure) => {
+                return Ok(Some(Tunnel {
+                    secure,
+                    direct: true,
+                }));
+            }
+            // A wrong code says more than any other failure: it is the one kept.
+            Err(e) if crypto::is_wrong_code(&e) => failure = Some(JoinError::WrongCode),
+            Err(e) => {
+                failure.get_or_insert(JoinError::Failed(e.to_string()));
+            }
         }
-    })?;
-    Ok(Some(Tunnel {
-        secure,
-        direct: true,
-    }))
+    }
+    match failure {
+        Some(failure) if !fallback => Err(failure),
+        _ => Ok(None),
+    }
+}
+
+fn relay_addresses(relay: &str) -> Result<Vec<SocketAddr>, JoinError> {
+    resolve_relay(relay).map_err(|e| JoinError::Unreachable(e.to_string()))
 }
 
 /// Through a relay with its short code (its own direct race, then the
 /// relay's byte stream).
-fn join_relay(config: &GuestConfig, relay_url: &str, code: &Code) -> Result<Tunnel, JoinError> {
-    let relays = resolve_relay(relay_url).map_err(|e| JoinError::Unreachable(e.to_string()))?;
+fn join_relay(
+    config: &GuestConfig,
+    relays: &[SocketAddr],
+    code: &Code,
+) -> Result<Tunnel, JoinError> {
     let direct_allowed = config.path != PathMode::RelayOnly;
     let (listeners, port) = if direct_allowed {
         match direct::listen(0) {
@@ -188,7 +223,7 @@ fn join_relay(config: &GuestConfig, relay_url: &str, code: &Code) -> Result<Tunn
     };
     let mut last = io::Error::other("no address");
     let mut stream = None;
-    for relay in &relays {
+    for relay in relays {
         match direct::connect_from(port, *relay, Duration::from_secs(5)) {
             Ok(s) => {
                 stream = Some((s, *relay));
@@ -249,6 +284,7 @@ fn join_relay(config: &GuestConfig, relay_url: &str, code: &Code) -> Result<Tunn
         config.path,
         session,
         port,
+        relay.ip().is_loopback(),
         candidates,
         Box::new(move |tx, deadline, stop| direct::accept(listeners, session, deadline, stop, tx)),
     )

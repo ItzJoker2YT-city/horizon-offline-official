@@ -6,7 +6,7 @@ What is being done on Horizon, what comes next and where you can help. There are
 
 ## At a glance
 
-Horizon is Minecraft: Java Edition 26.3 rewritten from scratch in Rust, so it runs faster on the same computer. Single player, LAN, servers, resource packs and Horizon's own mods work today, on your own copy of the game.
+Horizon is Minecraft: Java Edition 26.4.1 rewritten from scratch in Rust, aiming to run faster on the same computer. Single player, LAN, servers, resource packs and Horizon's own mods work today, on your own copy of the game.
 
 **Being done now**
 
@@ -34,19 +34,19 @@ Owner: [ludovic111](https://github.com/ludovic111) · Tracking: [#3909](https://
 
 <details><summary>Technical</summary>
 
-Frame pacing at render distance 32 ([#678](https://github.com/horizon-rust/horizon/issues/678)): long frames come from work competing with the render thread. In review: no main-thread tick stutter at high render distances ([#3827](https://github.com/horizon-rust/horizon/issues/3827)), each proto chunk's light view built once ([#3815](https://github.com/horizon-rust/horizon/issues/3815)), video memory handed back by the vertex arena ([#3466](https://github.com/horizon-rust/horizon/issues/3466)), chunk batches assembled on helper threads ([#3036](https://github.com/horizon-rust/horizon/issues/3036)), free structure starts in the generation workers ([#1760](https://github.com/horizon-rust/horizon/issues/1760)). Still open: far terrain at 48 to 64 chunks ([#718](https://github.com/horizon-rust/horizon/issues/718)) and CPU-bound fields of block entities ([#717](https://github.com/horizon-rust/horizon/issues/717)). Every change shows before and after numbers from `tools/perf_bench.py` against vanilla 26.3 ([docs/benchmark.md](docs/benchmark.md)).
+The original frame-pacing tracker ([#3909](https://github.com/horizon-rust/horizon/issues/3909)) is closed; the goal of steady frames at long render distances remains. Recent merged work: single-player far terrain recovers after a slow server reply ([#25771](https://github.com/horizon-rust/horizon/issues/25771)), with follow-up server and tile test maintenance ([#25952](https://github.com/horizon-rust/horizon/issues/25952), [#26420](https://github.com/horizon-rust/horizon/issues/26420)). Disk caches use LZ4 and cache missing entries ([#25608](https://github.com/horizon-rust/horizon/issues/25608)); baked caches can move between machines ([#25699](https://github.com/horizon-rust/horizon/issues/25699)). Neighbours are rebuilt only when the tile border they read changes ([#25697](https://github.com/horizon-rust/horizon/issues/25697)), and saved chunks provide far-terrain surfaces directly ([#26532](https://github.com/horizon-rust/horizon/issues/26532)). Android has a far-terrain worker cap ([#25698](https://github.com/horizon-rust/horizon/issues/25698)). Eligible vanilla mesh-shader frames can draw far terrain ([#22229](https://github.com/horizon-rust/horizon/issues/22229)), and the CPU column reducer has a targeted benchmark ([#24682](https://github.com/horizon-rust/horizon/issues/24682)). Per-frame allocation work removed hot-path heap churn in terrain and mesh shaders ([#21602](https://github.com/horizon-rust/horizon/issues/21602), [#25977](https://github.com/horizon-rust/horizon/issues/25977), [#25989](https://github.com/horizon-rust/horizon/issues/25989), [#21986](https://github.com/horizon-rust/horizon/issues/21986), [#22030](https://github.com/horizon-rust/horizon/issues/22030), [#22037](https://github.com/horizon-rust/horizon/issues/22037)). Compute-sliced mesh shaders and Hi-Z meshlet occlusion ([#21649](https://github.com/horizon-rust/horizon/issues/21649)), device/cache-aware terrain autotuning ([#21679](https://github.com/horizon-rust/horizon/issues/21679), [#21697](https://github.com/horizon-rust/horizon/issues/21697), [#23619](https://github.com/horizon-rust/horizon/issues/23619)), far-terrain LODs on mesh-shader frames ([#22229](https://github.com/horizon-rust/horizon/issues/22229), [#22241](https://github.com/horizon-rust/horizon/issues/22241), [#22279](https://github.com/horizon-rust/horizon/issues/22279), [#22297](https://github.com/horizon-rust/horizon/issues/22297)), lossless partial terrain face packing ([#19120](https://github.com/horizon-rust/horizon/issues/19120)), opt-in greedy meshing ([#25708](https://github.com/horizon-rust/horizon/issues/25708)), SIMD frustum culling ([#26034](https://github.com/horizon-rust/horizon/issues/26034)), cheaper Simple Distant Chunks meshes ([#27184](https://github.com/horizon-rust/horizon/issues/27184)), section prefetch ([#27271](https://github.com/horizon-rust/horizon/issues/27271)) and visible rain and snow streaks ([#27284](https://github.com/horizon-rust/horizon/issues/27284)) also merged. These changes do not establish an end-to-end frame-rate gain; compare the same loaded scene, settings and terrain detail ([docs/benchmark.md](docs/benchmark.md)).
 
 </details>
 
 #### Servers that hold 20 TPS with 50 to 100 players
 
-Servers that keep 20 ticks per second with 50 to 100 players. Today Horizon holds it up to 50 bots and drops to about 10 at 100.
+Servers that keep 20 ticks per second with 50 to 100 players. In the latest benchmark Horizon holds it with up to 100 bots.
 
 Owner: [ludovic111](https://github.com/ludovic111) · Tracking: [#3910](https://github.com/horizon-rust/horizon/issues/3910)
 
 <details><summary>Technical</summary>
 
-Measured against vanilla on equal work ([docs/server.md](docs/server.md), Scale): Horizon is ahead with few players and when exploring, but vanilla's tick is shorter with 25 to 50 players near spawn. Ideas on the list: send entity changes instead of rebuilding every entity each tick (about 15 percent), fewer memory reads in random ticks and collision scans, cheaper item collision checks, mob AI and natural spawning. The bot benchmark (`horizon-bots`) is the proof.
+Measured on equal work ([docs/performance/server-benchmarks.md](docs/performance/server-benchmarks.md)): up to 50 bots Horizon's tick takes 34–44 % less time than vanilla's, and it keeps 20 TPS at 100. Merged work reduces entity-tracking scratch reuse, tick stalls, scheduled-tick deadline skips, and random-tick, collision, spawning and TNT costs, and adds short chunk references for Horizon clients ([#22228](https://github.com/horizon-rust/horizon/issues/22228), [#22312](https://github.com/horizon-rust/horizon/issues/22312), [#22335](https://github.com/horizon-rust/horizon/issues/22335), [#22354](https://github.com/horizon-rust/horizon/issues/22354), [#23721](https://github.com/horizon-rust/horizon/issues/23721), [#23815](https://github.com/horizon-rust/horizon/issues/23815), [#24372](https://github.com/horizon-rust/horizon/issues/24372), [#24625](https://github.com/horizon-rust/horizon/issues/24625), [#24669](https://github.com/horizon-rust/horizon/issues/24669), [#24949](https://github.com/horizon-rust/horizon/issues/24949), [#25552](https://github.com/horizon-rust/horizon/issues/25552), [#25650](https://github.com/horizon-rust/horizon/issues/25650), [#25794](https://github.com/horizon-rust/horizon/issues/25794), [#26319](https://github.com/horizon-rust/horizon/issues/26319), [#26705](https://github.com/horizon-rust/horizon/issues/26705), [#27021](https://github.com/horizon-rust/horizon/issues/27021), [#27079](https://github.com/horizon-rust/horizon/issues/27079)); TNT chain and tick-sprint benchmarks and timed `/profiler` captures also landed ([#27199](https://github.com/horizon-rust/horizon/issues/27199), [#27436](https://github.com/horizon-rust/horizon/issues/27436)). Still open: send entity changes instead of rebuilding every entity each tick, cheaper item collision checks, mob AI and natural spawning. The bot benchmark (`horizon-bots`) is the proof.
 
 More: [#3847](https://github.com/horizon-rust/horizon/issues/3847) · [#2608](https://github.com/horizon-rust/horizon/issues/2608)
 
@@ -62,7 +62,7 @@ Owner: [ThatCakeIsAPie](https://github.com/ThatCakeIsAPie) · Tracking: [#3913](
 
 <details><summary>Technical</summary>
 
-`horizon-port-pack` carries a pack's data-driven content over, and 26.2 data packs are upgraded to 26.3's format ([#3369](https://github.com/horizon-rust/horizon/issues/3369)). In review: worlds taller than 32 sections and each level's shape from its dimension type ([#3480](https://github.com/horizon-rust/horizon/issues/3480), [#3488](https://github.com/horizon-rust/horizon/issues/3488)), data-pack biomes in local and remote worlds ([#3491](https://github.com/horizon-rust/horizon/issues/3491)), block state providers ([#3802](https://github.com/horizon-rust/horizon/issues/3802)), surface rules by biome id ([#3366](https://github.com/horizon-rust/horizon/issues/3366)), Lithostitched's pool and processor modifiers ([#1777](https://github.com/horizon-rust/horizon/issues/1777)). Mods whose Java code does more than world generation don't run ([docs/modpacks.md](docs/modpacks.md)).
+`horizon-port-pack` carries a pack's data-driven content over, including the earlier upgrade of 26.2 data packs to 26.3's format ([#3369](https://github.com/horizon-rust/horizon/issues/3369)). Merged work includes worlds taller than 32 sections and each level's shape from its dimension type ([#3480](https://github.com/horizon-rust/horizon/issues/3480), [#3488](https://github.com/horizon-rust/horizon/issues/3488)), data-pack biomes in local and remote worlds ([#3491](https://github.com/horizon-rust/horizon/issues/3491)), block state providers ([#3802](https://github.com/horizon-rust/horizon/issues/3802)), surface rules by biome id ([#3366](https://github.com/horizon-rust/horizon/issues/3366)), Lithostitched's pool and processor modifiers ([#1777](https://github.com/horizon-rust/horizon/issues/1777)). Merged world-generation work also shares a chunk's biome search and deep rock ([#29318](https://github.com/horizon-rust/horizon/issues/29318)), consolidates placement checks and block write paths ([#29344](https://github.com/horizon-rust/horizon/issues/29344)), and uses the world's generator settings for far terrain ([#29116](https://github.com/horizon-rust/horizon/issues/29116)). Mods whose Java code does more than world generation don't run ([docs/modpacks.md](docs/modpacks.md)).
 
 </details>
 
@@ -76,9 +76,7 @@ Owner: [levzzz5154](https://github.com/levzzz5154) · Tracking: [#3911](https://
 
 <details><summary>Technical</summary>
 
-One item for all modding work ([#3911](https://github.com/horizon-rust/horizon/issues/3911)), led by levzzz5154 with vladislav_hagen; the order between the parts is theirs. Native mods on stable hook points (game/native_hooks.rs, [#3345](https://github.com/horizon-rust/horizon/issues/3345), [#3346](https://github.com/horizon-rust/horizon/issues/3346), [#3434](https://github.com/horizon-rust/horizon/issues/3434), [#3435](https://github.com/horizon-rust/horizon/issues/3435)) built by the launcher ([#3388](https://github.com/horizon-rust/horizon/issues/3388), [#3855](https://github.com/horizon-rust/horizon/issues/3855)); server-side hooks ([#3878](https://github.com/horizon-rust/horizon/issues/3878), [#3706](https://github.com/horizon-rust/horizon/issues/3706)); mod-owned screens, input and drawing; tools for mod makers (templates, `native.py check`); the registry ([#1634](https://github.com/horizon-rust/horizon/issues/1634), [#1642](https://github.com/horizon-rust/horizon/issues/1642), [#1659](https://github.com/horizon-rust/horizon/issues/1659)); machines with inventories and menus ([#1189](https://github.com/horizon-rust/horizon/issues/1189)); mods that read and change the world through the server. [docs/native-mods.md](docs/native-mods.md).
-
-More: [#3351](https://github.com/horizon-rust/horizon/issues/3351) · [#3353](https://github.com/horizon-rust/horizon/issues/3353) · [#3360](https://github.com/horizon-rust/horizon/issues/3360) · [#1596](https://github.com/horizon-rust/horizon/issues/1596) · [#1635](https://github.com/horizon-rust/horizon/issues/1635)
+One item for all modding work ([#3911](https://github.com/horizon-rust/horizon/issues/3911)), led by levzzz5154; the order between the parts is theirs. Native mods on stable hook points (game/native_hooks.rs, [#3345](https://github.com/horizon-rust/horizon/issues/3345), [#3346](https://github.com/horizon-rust/horizon/issues/3346), [#3434](https://github.com/horizon-rust/horizon/issues/3434), [#3435](https://github.com/horizon-rust/horizon/issues/3435)) built by the launcher ([#3388](https://github.com/horizon-rust/horizon/issues/3388), [#3855](https://github.com/horizon-rust/horizon/issues/3855)); server-side hooks ([#3878](https://github.com/horizon-rust/horizon/issues/3878), [#3706](https://github.com/horizon-rust/horizon/issues/3706)); mod-owned screens, input and drawing; tools for mod makers (templates, `native.py check`); the registry ([#1634](https://github.com/horizon-rust/horizon/issues/1634), [#1642](https://github.com/horizon-rust/horizon/issues/1642), [#1659](https://github.com/horizon-rust/horizon/issues/1659)); machines with inventories and menus ([#1189](https://github.com/horizon-rust/horizon/issues/1189)); mods that read and change the world through the server. The native mod host and Mod API expanded with new hooks, storage, screens, world data and client calls ([#22687](https://github.com/horizon-rust/horizon/issues/22687), [#25254](https://github.com/horizon-rust/horizon/issues/25254), [#25271](https://github.com/horizon-rust/horizon/issues/25271), [#26953](https://github.com/horizon-rust/horizon/issues/26953), [#26954](https://github.com/horizon-rust/horizon/issues/26954), [#26955](https://github.com/horizon-rust/horizon/issues/26955), [#27048](https://github.com/horizon-rust/horizon/issues/27048), [#27055](https://github.com/horizon-rust/horizon/issues/27055), [#27063](https://github.com/horizon-rust/horizon/issues/27063), [#27103](https://github.com/horizon-rust/horizon/issues/27103), [#27116](https://github.com/horizon-rust/horizon/issues/27116), [#27120](https://github.com/horizon-rust/horizon/issues/27120), [#27126](https://github.com/horizon-rust/horizon/issues/27126), [#27182](https://github.com/horizon-rust/horizon/issues/27182), [#27205](https://github.com/horizon-rust/horizon/issues/27205), [#27269](https://github.com/horizon-rust/horizon/issues/27269), [#27280](https://github.com/horizon-rust/horizon/issues/27280), [#27299](https://github.com/horizon-rust/horizon/issues/27299), [#27312](https://github.com/horizon-rust/horizon/issues/27312), [#27358](https://github.com/horizon-rust/horizon/issues/27358), [#27370](https://github.com/horizon-rust/horizon/issues/27370), [#27437](https://github.com/horizon-rust/horizon/issues/27437)). [docs/modding/src/how-to/native-mods.md](docs/modding/src/how-to/native-mods.md).
 
 </details>
 
@@ -92,7 +90,7 @@ Owner: [ludovic111](https://github.com/ludovic111) · Tracking: [#3914](https://
 
 <details><summary>Technical</summary>
 
-Since [#1514](https://github.com/horizon-rust/horizon/issues/1514) single player runs on the server thread (`game/integrated.rs`) and the window joins it as a client. The open `[server-thread]` issues list the gaps. In review: breeding's advancement and statistic ([#3873](https://github.com/horizon-rust/horizon/issues/3873)), the client's menu when the server replaces the player ([#3841](https://github.com/horizon-rust/horizon/issues/3841)), splashes when falling in water ([#3621](https://github.com/horizon-rust/horizon/issues/3621)). [docs/server-levels.md](docs/server-levels.md).
+Since [#1514](https://github.com/horizon-rust/horizon/issues/1514) single player runs on the server thread (`game/integrated.rs`) and the window joins it as a client. The open `[server-thread]` issues list the gaps. Merged: breeding's advancement and statistic ([#3873](https://github.com/horizon-rust/horizon/issues/3873)), and the client's menu when the server replaces the player ([#3841](https://github.com/horizon-rust/horizon/issues/3841)). The water-splash pull request ([#3621](https://github.com/horizon-rust/horizon/issues/3621)) was closed without merging. Recent merged work: the integrated server's own player no longer times out ([#21823](https://github.com/horizon-rust/horizon/issues/21823)), guests save on save-all ([#23263](https://github.com/horizon-rust/horizon/issues/23263)), dedicated advancement announcements are logged and integrated joins cached ([#23258](https://github.com/horizon-rust/horizon/issues/23258)), the single-player client receives 128 chunks a tick ([#27688](https://github.com/horizon-rust/horizon/issues/27688)), and far terrain recovers after a slow server tick ([#25771](https://github.com/horizon-rust/horizon/issues/25771)). [docs/server-levels.md](docs/server-levels.md).
 
 </details>
 
@@ -106,7 +104,7 @@ Owner: [ludovic111](https://github.com/ludovic111) · Tracking: [#3915](https://
 
 <details><summary>Technical</summary>
 
-For an account that owns the game: any version downloaded with the Java it needs ([#3406](https://github.com/horizon-rust/horizon/issues/3406)), Java instances, the version list and the CLI ([#3395](https://github.com/horizon-rust/horizon/issues/3395)), the start command read from the version JSON ([#3419](https://github.com/horizon-rust/horizon/issues/3419)). Next: Play for a Java instance, Fabric and Quilt, then NeoForge and Forge; Modrinth with compatibility filtering and dependencies; imports from Prism, MultiMC, the CurseForge app, the Modrinth App, ATLauncher and the official launcher, each from its documented on-disk format.
+For an account that owns the game: any version downloaded with the Java it needs ([#3406](https://github.com/horizon-rust/horizon/issues/3406)), Java instances, the version list and the CLI ([#3395](https://github.com/horizon-rust/horizon/issues/3395)), the start command read from the version JSON ([#3419](https://github.com/horizon-rust/horizon/issues/3419)). Merged launcher work: Forge and NeoForge loader kinds and version lists ([#7736](https://github.com/horizon-rust/horizon/issues/7736), [#7740](https://github.com/horizon-rust/horizon/issues/7740)), picking a loader's version in New instance ([#7998](https://github.com/horizon-rust/horizon/issues/7998)), and importing a modded .mrpack as a Java instance ([#7987](https://github.com/horizon-rust/horizon/issues/7987)). Recent fixes reject new Horizon build pins on Java instances ([#28639](https://github.com/horizon-rust/horizon/issues/28639)), report unreadable imports and refuse open worlds ([#28588](https://github.com/horizon-rust/horizon/issues/28588)), try the next source when a .mrpack fails ([#28430](https://github.com/horizon-rust/horizon/issues/28430)), and find Modrinth projects by slug or id ([#28197](https://github.com/horizon-rust/horizon/issues/28197)). Still open: Play for a Java instance, Fabric and Quilt; Modrinth compatibility filtering and dependencies; imports from Prism, MultiMC, the CurseForge app, the Modrinth App, ATLauncher and the official launcher, each from its documented on-disk format.
 
 More: [#3506](https://github.com/horizon-rust/horizon/issues/3506)
 
@@ -122,7 +120,7 @@ Owner: [ludovic111](https://github.com/ludovic111) · Tracking: [#3916](https://
 
 <details><summary>Technical</summary>
 
-A review of the whole tree: dead code and stubs removed ([#1432](https://github.com/horizon-rust/horizon/issues/1432), [#1658](https://github.com/horizon-rust/horizon/issues/1658)), one probe binary per crate ([#1453](https://github.com/horizon-rust/horizon/issues/1453), [#1454](https://github.com/horizon-rust/horizon/issues/1454)), shared harness helpers ([#1448](https://github.com/horizon-rust/horizon/issues/1448)), clippy clean on the whole tree ([#1707](https://github.com/horizon-rust/horizon/issues/1707)). [docs/architecture.md](docs/architecture.md) maps each feature to its files and harnesses.
+A review of the whole tree: dead code and stubs removed ([#1432](https://github.com/horizon-rust/horizon/issues/1432), [#1658](https://github.com/horizon-rust/horizon/issues/1658)), one probe binary per crate ([#1453](https://github.com/horizon-rust/horizon/issues/1453), [#1454](https://github.com/horizon-rust/horizon/issues/1454)), shared harness helpers ([#1448](https://github.com/horizon-rust/horizon/issues/1448)), clippy clean on the whole tree ([#1707](https://github.com/horizon-rust/horizon/issues/1707)). Recent merged cleanup restores unused-code warnings for section writes ([#26686](https://github.com/horizon-rust/horizon/issues/26686)), shares module-handle resources ([#29478](https://github.com/horizon-rust/horizon/issues/29478)), and streamlines server configuration publishing ([#29522](https://github.com/horizon-rust/horizon/issues/29522)). [docs/architecture.md](docs/architecture.md) maps each feature to its files and harnesses.
 
 </details>
 
@@ -134,7 +132,7 @@ Owner: [kacpherek](https://github.com/kacpherek) · Tracking: [#3912](https://gi
 
 <details><summary>Technical</summary>
 
-The port ledger ([tools/port_ledger.py](tools/port_ledger.py), tools/port_map/, [#3139](https://github.com/horizon-rust/horizon/issues/3139)) gives every 26.3 method a verdict and links the harnesses that cover it ([#3526](https://github.com/horizon-rust/horizon/issues/3526)). The player-visible gaps are ten lists, one per area ([#3512](https://github.com/horizon-rust/horizon/issues/3512) to [#3521](https://github.com/horizon-rust/horizon/issues/3521)); a fix translates the vanilla method, ticks its row and carries the `parity` label. Start from .claude/skills/vanilla-parity.
+The port ledger ([tools/port_ledger.py](tools/port_ledger.py), tools/port_map/, [#3139](https://github.com/horizon-rust/horizon/issues/3139)) audited the 26.3 methods and links the harnesses that cover them ([#3526](https://github.com/horizon-rust/horizon/issues/3526)). The current game and parity target is 26.4.1 ([#25407](https://github.com/horizon-rust/horizon/issues/25407)). The original player-visible gaps are ten lists, one per area ([#3512](https://github.com/horizon-rust/horizon/issues/3512) to [#3521](https://github.com/horizon-rust/horizon/issues/3521)); a fix translates the vanilla method, ticks its row and carries the `parity` label. Start from .claude/skills/vanilla-parity.
 
 More: [#3513](https://github.com/horizon-rust/horizon/issues/3513) · [#3514](https://github.com/horizon-rust/horizon/issues/3514) · [#3515](https://github.com/horizon-rust/horizon/issues/3515) · [#3516](https://github.com/horizon-rust/horizon/issues/3516) · [#3517](https://github.com/horizon-rust/horizon/issues/3517) · [#3518](https://github.com/horizon-rust/horizon/issues/3518) · [#3519](https://github.com/horizon-rust/horizon/issues/3519) · [#3520](https://github.com/horizon-rust/horizon/issues/3520)
 
@@ -150,7 +148,7 @@ New public numbers comparing Horizon with vanilla on many kinds of computers, me
 
 <details><summary>Technical</summary>
 
-Redo the comparison after the current performance work ([#1073](https://github.com/horizon-rust/horizon/issues/1073)); reliability, coverage and presentation ([#1346](https://github.com/horizon-rust/horizon/issues/1346)); a scene must count as loaded only once its first chunk arrives ([#1749](https://github.com/horizon-rust/horizon/issues/1749)). Next: a performance history across releases (an automatic comparison of each release with the last, on a timeline), more report fields (server TPS and MSPT, power, battery drain, temperature, throttling) and more hardware (a MacBook on battery, low-end laptops, community reports). Players' reports come in through `--benchmark` and `horizon-launcher data benchmark` ([docs/benchmark.md](docs/benchmark.md)).
+Earlier comparison issues are closed ([#1073](https://github.com/horizon-rust/horizon/issues/1073), [#1346](https://github.com/horizon-rust/horizon/issues/1346), [#1749](https://github.com/horizon-rust/horizon/issues/1749)). Next: fresh public numbers on the current game version and on more hardware, a performance history across releases (an automatic comparison of each release with the last, on a timeline), more report fields (server TPS and MSPT, power, battery drain, temperature, throttling) and more hardware (a MacBook on battery, low-end laptops, community reports). Server scale is published in [#12930](https://github.com/horizon-rust/horizon/issues/12930) and [docs/performance/server-benchmarks.md](docs/performance/server-benchmarks.md). Players' reports come in through `--benchmark` and `horizon-launcher data benchmark` ([docs/benchmark.md](docs/benchmark.md)).
 
 </details>
 
@@ -160,7 +158,7 @@ Creating a world and joining it should be quick even on a four-thread laptop, wh
 
 <details><summary>Technical</summary>
 
-Cut the per-column generation cost (noise sampling, surface rules, aquifers) and the lock convoy on structure starts, and leave one core free for the rest of the game as vanilla does ([#1760](https://github.com/horizon-rust/horizon/issues/1760) and [#1778](https://github.com/horizon-rust/horizon/issues/1778), in review, are listed under 'Steady frames at long render distances'). Still to profile on small CPUs: the first seconds of a fresh world deliver no chunk, and fluids remesh for about a minute after loading. Measured with `tools/perf_bench.py` ([docs/benchmark.md](docs/benchmark.md), [docs/profiling.md](docs/profiling.md)).
+Merged: workers build free structure starts rather than queuing ([#1760](https://github.com/horizon-rust/horizon/issues/1760)), worker pools leave one core free by default ([#1778](https://github.com/horizon-rust/horizon/issues/1778)), and chunks load and generate while a save waits for the disk ([#27771](https://github.com/horizon-rust/horizon/issues/27771)). Merged generation work vectorizes noise, density, surface rules, splines and aquifers ([#21978](https://github.com/horizon-rust/horizon/issues/21978), [#22185](https://github.com/horizon-rust/horizon/issues/22185), [#22188](https://github.com/horizon-rust/horizon/issues/22188), [#25905](https://github.com/horizon-rust/horizon/issues/25905), [#25906](https://github.com/horizon-rust/horizon/issues/25906), [#25950](https://github.com/horizon-rust/horizon/issues/25950), [#25967](https://github.com/horizon-rust/horizon/issues/25967), [#25970](https://github.com/horizon-rust/horizon/issues/25970), [#26015](https://github.com/horizon-rust/horizon/issues/26015)), cuts structure and chunk-generator overhead ([#24637](https://github.com/horizon-rust/horizon/issues/24637), [#24748](https://github.com/horizon-rust/horizon/issues/24748), [#24780](https://github.com/horizon-rust/horizon/issues/24780), [#25491](https://github.com/horizon-rust/horizon/issues/25491), [#26622](https://github.com/horizon-rust/horizon/issues/26622)), speeds biome and lighting work ([#26091](https://github.com/horizon-rust/horizon/issues/26091)), shares scheduler work and scratch state ([#25969](https://github.com/horizon-rust/horizon/issues/25969)), and shares chunk-column biome and deep-rock work ([#29318](https://github.com/horizon-rust/horizon/issues/29318)). Fluid remeshing is profiled and left as it is: the sections meshed again in the minute after loading are 3 % of those meshed while loading. Measure with `tools/perf_bench.py` ([docs/benchmark.md](docs/benchmark.md), [docs/profiling.md](docs/profiling.md)).
 
 </details>
 
@@ -182,7 +180,7 @@ Draw the game at a lower resolution and sharpen it to your screen's size, in the
 
 <details><summary>Technical</summary>
 
-A render-scale setting below the window size with an upscaler of our own that runs on every wgpu backend. Proof: frame time against native resolution on integrated GPUs, and screenshots for image quality. Issue [#1403](https://github.com/horizon-rust/horizon/issues/1403).
+Existing TAA upscaling gained a sharpness setting ([#11786](https://github.com/horizon-rust/horizon/issues/11786)) and works under a shader pack without a post chain ([#18665](https://github.com/horizon-rust/horizon/issues/18665)). Still open: a render-scale setting below the window size with an upscaler of our own that runs on every wgpu backend. Proof: frame time against native resolution on integrated GPUs, and screenshots for image quality.
 
 More: [#3762](https://github.com/horizon-rust/horizon/issues/3762) · [#3763](https://github.com/horizon-rust/horizon/issues/3763) · [#3764](https://github.com/horizon-rust/horizon/issues/3764)
 
@@ -194,7 +192,7 @@ Speeding up the code that reads and writes the blocks of the world, which almost
 
 <details><summary>Technical</summary>
 
-`PalettedContainer` and `PackedStorage` find an entry's word by multiply and shift instead of an integer division ([#1790](https://github.com/horizon-rust/horizon/issues/1790), [#1794](https://github.com/horizon-rust/horizon/issues/1794)); meshing looks up baked models by index, not by name ([#1747](https://github.com/horizon-rust/horizon/issues/1747)). Each change keeps the paletted storage harnesses identical and shows its microbenchmark ([docs/performance/paletted-container-access-results.md](docs/performance/paletted-container-access-results.md)).
+`PalettedContainer` and `PackedStorage` find an entry's word by multiply and shift instead of an integer division ([#1794](https://github.com/horizon-rust/horizon/issues/1794)); meshing looks up baked models by index, not by name ([#1747](https://github.com/horizon-rust/horizon/issues/1747)). The earlier draft [#1790](https://github.com/horizon-rust/horizon/issues/1790) closed without merging. Merged work since: SIMD palette unpacking ([#22189](https://github.com/horizon-rust/horizon/issues/22189)), smaller resident `BlockSection` ([#24281](https://github.com/horizon-rust/horizon/issues/24281)), precomputed `PackedStorage` slot parameters ([#24373](https://github.com/horizon-rust/horizon/issues/24373)), bit-packing and SWAR fast paths ([#25931](https://github.com/horizon-rust/horizon/issues/25931)), less resident-region memory ([#25543](https://github.com/horizon-rust/horizon/issues/25543)) and deduplicated load tables ([#27227](https://github.com/horizon-rust/horizon/issues/27227)). Each change keeps the paletted storage harnesses identical and shows its microbenchmark in its pull request.
 
 </details>
 
@@ -206,7 +204,7 @@ Manage a server from a console, ban and pardon players, and drive it from other 
 
 <details><summary>Technical</summary>
 
-`horizon-server console` (a text interface), `ban`, `pardon`, `ban-ip` and `mcp` over stdio. Admin API additions: the player list, kick, ban, op and whitelist, an SSE stream of logs and events, a text metrics endpoint, config GET and PATCH, backup delete and download. The last pieces merged: bans edited while the server is stopped ([#9767](https://github.com/horizon-rust/horizon/issues/9767)) and the MCP tools' contracts pinned by a test ([#9748](https://github.com/horizon-rust/horizon/issues/9748)). The panel's later features and vanilla's management protocol are their own item (server-panel-management). [docs/server.md](docs/server.md), [docs/api/server.md](docs/api/server.md).
+`horizon-server console` (a text interface), `ban`, `pardon`, `ban-ip` and `mcp` over stdio. Admin API additions: the player list, kick, ban, op and whitelist, an SSE stream of logs and events, a text metrics endpoint, config GET and PATCH, backup delete and download. All linked pull requests are merged, including bans edited while the server is stopped ([#9767](https://github.com/horizon-rust/horizon/issues/9767)) and the MCP tools' contracts pinned by a test ([#9748](https://github.com/horizon-rust/horizon/issues/9748)); it moves to shipped once a game release carries them. The panel's later features and vanilla's management protocol are their own item (server-panel-management). [docs/server.md](docs/server.md), [docs/api/server.md](docs/api/server.md).
 
 </details>
 
@@ -216,7 +214,7 @@ Smoother hosting: a real Windows service, a backup before every update, backups 
 
 <details><summary>Technical</summary>
 
-A Windows service wrapper instead of the logon scheduled task; `backups.before_update`; hot reload of config for view distance and the message of the day (needs engine support); backups that keep world and player state ([#1808](https://github.com/horizon-rust/horizon/issues/1808), a contributor's draft, in review). [docs/hosting.md](docs/hosting.md), docs/server.md.
+A Windows service wrapper would replace the logon scheduled task. The draft to keep world and player state in backups closed without merging ([#1808](https://github.com/horizon-rust/horizon/issues/1808)). An update always backs up the world first, and `config set` changes the view distance, the simulation distance and the message of the day on a running server. [docs/hosting.md](docs/hosting.md), docs/server.md.
 
 </details>
 
@@ -238,7 +236,7 @@ Single player has one way to run, the server thread, so every fix works everywhe
 
 <details><summary>Technical</summary>
 
-`--in-frame` (also `--no-server-thread` and `HORIZON_SERVER_THREAD=0`) ticked the world inside the window's `Game`. [#6473](https://github.com/horizon-rust/horizon/issues/6473) removes it with the code only it reached (the window's world loader and player tick, its portal travel and loading screen, the in-frame LAN host); the harnesses run on the server thread. See also 'Single player as a server' and [docs/server-levels.md](docs/server-levels.md).
+`--in-frame` (also `--no-server-thread` and `HORIZON_SERVER_THREAD=0`) ticked the world inside the window's `Game`. The in-frame path and the code only it reached (the window's world loader and player tick, its portal travel and loading screen, the in-frame LAN host) were removed ([#6473](https://github.com/horizon-rust/horizon/issues/6473), [#6965](https://github.com/horizon-rust/horizon/issues/6965)); the harnesses run on the server thread. It stays in Next until a game release carries the removal. See also 'Single player as a server' and [docs/server-levels.md](docs/server-levels.md).
 
 </details>
 
@@ -264,9 +262,9 @@ Shader packs were removed and are being rebuilt from scratch. They come back, of
 
 <details><summary>Technical</summary>
 
-A clean-room rewrite in `horizon-shaderpack`, from the packs' public format documentation only: reading packs, the preprocessor and `.properties` files are merged ([#1584](https://github.com/horizon-rust/horizon/issues/1584), [#1585](https://github.com/horizon-rust/horizon/issues/1585), [#1586](https://github.com/horizon-rust/horizon/issues/1586)); translating programs to WGSL through naga, buffers, uniforms and the terrain, entity, sky, weather and hand stages are in review ([#1698](https://github.com/horizon-rust/horizon/issues/1698) to [#1801](https://github.com/horizon-rust/horizon/issues/1801)).
+A clean-room rewrite in `horizon-shaderpack`, from the packs' public format documentation only. Pack reading, preprocessing and `.properties` support have merged ([#1584](https://github.com/horizon-rust/horizon/issues/1584), [#1585](https://github.com/horizon-rust/horizon/issues/1585), [#1586](https://github.com/horizon-rust/horizon/issues/1586)). Merged rendering stages include terrain ([#1698](https://github.com/horizon-rust/horizon/issues/1698)), entities and block entities ([#1771](https://github.com/horizon-rust/horizon/issues/1771)), rain and snow ([#1786](https://github.com/horizon-rust/horizon/issues/1786)), and hands ([#1801](https://github.com/horizon-rust/horizon/issues/1801)).
 
-More: [#1561](https://github.com/horizon-rust/horizon/issues/1561) · [#1771](https://github.com/horizon-rust/horizon/issues/1771) · [#1786](https://github.com/horizon-rust/horizon/issues/1786) · [#9045](https://github.com/horizon-rust/horizon/issues/9045) · [#6233](https://github.com/horizon-rust/horizon/issues/6233) · [#6485](https://github.com/horizon-rust/horizon/issues/6485) · [#3734](https://github.com/horizon-rust/horizon/issues/3734) · [#3125](https://github.com/horizon-rust/horizon/issues/3125)
+More: [#1561](https://github.com/horizon-rust/horizon/issues/1561) · [#9045](https://github.com/horizon-rust/horizon/issues/9045) · [#6233](https://github.com/horizon-rust/horizon/issues/6233) · [#6485](https://github.com/horizon-rust/horizon/issues/6485) · [#3734](https://github.com/horizon-rust/horizon/issues/3734) · [#3125](https://github.com/horizon-rust/horizon/issues/3125)
 
 </details>
 
@@ -280,7 +278,7 @@ Owner: [ludovic111](https://github.com/ludovic111)
 
 <details><summary>Technical</summary>
 
-Based on the site concept by the Team (Bricolage Grotesque, a night sky and an animated pixel sunset). Screens and flows are designed first, then small PRs; tokens in [crates/horizon-theme](crates/horizon-theme) and rules in [docs/design-system.md](docs/design-system.md), the game's vanilla look unchanged. Measured before and after: startup, frame time and idle CPU/GPU, reduced motion honoured. Mods screens separate Horizon native mods from Java mods; a running instance can be stopped from the launcher.
+Based on the site concept by the Team (Bricolage Grotesque, a night sky and an animated pixel sunset). Screens and flows are designed first, then small PRs; tokens in [crates/horizon-theme](crates/horizon-theme) and rules in [docs/design-system.md](docs/design-system.md), the game's vanilla look unchanged. Measured before and after: startup, frame time and idle CPU/GPU, reduced motion honoured. Mods screens separate Horizon native mods from Java mods; a running instance can be stopped from the launcher. Recent launcher work adds accessible control names and roles ([#23908](https://github.com/horizon-rust/horizon/issues/23908), [#24813](https://github.com/horizon-rust/horizon/issues/24813)) and further layout and navigation fixes ([#26878](https://github.com/horizon-rust/horizon/issues/26878), [#27012](https://github.com/horizon-rust/horizon/issues/27012)); linked pull requests are merged and wait for a release.
 
 More: [#3635](https://github.com/horizon-rust/horizon/issues/3635) · [#3636](https://github.com/horizon-rust/horizon/issues/3636) · [#3637](https://github.com/horizon-rust/horizon/issues/3637)
 
@@ -308,7 +306,7 @@ Several smaller speed-ups, each measured: idle block entities that sleep, cheape
 
 <details><summary>Technical</summary>
 
-Block entities and hoppers that skip work when idle (the hopper item scan is already skipped when no item is near); a particle frustum test first (also a parity gap), then particle quads built on the GPU; jigsaw shortcuts that skip blocked connectors and pool elements known not to fit, with layouts unchanged (trial chambers and ancient cities first); batched raw mouse input on Windows for 8000 Hz mice; a better atlas packer for huge resource packs (a 64x pack builds a 704 MiB atlas for 452 MiB of textures); sign-heavy scenes ([#1461](https://github.com/horizon-rust/horizon/issues/1461)). Profile first, keep what pays, show before and after numbers.
+Block entities and hoppers that skip work when idle (the hopper item scan is already skipped when no item is near); a particle frustum test (also a parity gap); GPU particle quad expansion is now the default on supported hardware ([#27263](https://github.com/horizon-rust/horizon/issues/27263)); jigsaw shortcuts that skip blocked connectors and pool elements known not to fit, with layouts unchanged (trial chambers and ancient cities first); batched raw mouse input on Windows for 8000 Hz mice; a better atlas packer for huge resource packs (a 64x pack builds a 704 MiB atlas for 452 MiB of textures); sign-heavy scenes ([#1461](https://github.com/horizon-rust/horizon/issues/1461)). Resource-pack startup work was cut in [#24804](https://github.com/horizon-rust/horizon/issues/24804), with further merged savings in [#25359](https://github.com/horizon-rust/horizon/issues/25359), [#27234](https://github.com/horizon-rust/horizon/issues/27234) and [#27342](https://github.com/horizon-rust/horizon/issues/27342); further gains need measurement. Profile first, keep what pays, show before and after numbers.
 
 More: [docs/profiling.md](docs/profiling.md) · [#7752](https://github.com/horizon-rust/horizon/issues/7752) · [#8251](https://github.com/horizon-rust/horizon/issues/8251) · [#10229](https://github.com/horizon-rust/horizon/issues/10229)
 
@@ -384,7 +382,7 @@ Making mods that add machines, magic and mobs work in Horizon, in steps, startin
 
 <details><summary>Technical</summary>
 
-333 of the 496 mods in a big pack (ATM10) contain code. Issue [#1854](https://github.com/horizon-rust/horizon/issues/1854) ranks the gaps (ticking block entities, networking, rendering, menus, inventories) that unlock them in tiers, with machines first as the recommended path. Code mods are native mods now ([docs/native-mods.md](docs/native-mods.md)): each port is a horizon-mixins bundle. The path isn't started yet ([docs/modpacks.md](docs/modpacks.md)).
+333 of the 496 mods in a big pack (ATM10) contain code. Issue [#1854](https://github.com/horizon-rust/horizon/issues/1854) ranks the gaps (ticking block entities, networking, rendering, menus, inventories) that unlock them in tiers, with machines first as the recommended path. Code mods are native mods now ([docs/modding/src/how-to/native-mods.md](docs/modding/src/how-to/native-mods.md)): each port is a horizon-mixins bundle. The path isn't started yet ([docs/modpacks.md](docs/modpacks.md)).
 
 </details>
 
@@ -416,9 +414,9 @@ Join servers that run older Minecraft versions, such as 1.21 or 1.8 PvP servers,
 
 <details><summary>Technical</summary>
 
-Asked often in the suggestion queue. Horizon speaks 26.3's protocol; the path is a native protocol adapter in Rust that translates older versions' packets, not a downloaded Java proxy. Java instances in the launcher already play any version with the real game.
+Asked often in the suggestion queue. Horizon targets protocol 779 (26.4.1). The native Rust adapter already recognizes older protocols back to 1.20.2 ([docs/native-client.md](docs/native-client.md)); recent fixes cover older-version jukeboxes ([#27118](https://github.com/horizon-rust/horizon/issues/27118)) and joining during a server restart ([#27119](https://github.com/horizon-rust/horizon/issues/27119)). Recognized protocols do not guarantee full compatibility; earlier releases such as 1.8 remain outside the implemented adapter set. Java instances in the launcher play older versions with the real game.
 
-More: [#3023](https://github.com/horizon-rust/horizon/issues/3023)
+More: [#3023](https://github.com/horizon-rust/horizon/issues/3023) · [#25407](https://github.com/horizon-rust/horizon/issues/25407)
 
 </details>
 
@@ -472,7 +470,7 @@ Install and run a Horizon dedicated server from a terminal with a single command
 
 <details><summary>Technical</summary>
 
-A player's idea (#horizon-ideas). `horizon-server` already runs headless; left: an install script (Linux/macOS shell, Windows PowerShell) that fetches the signed release, checks it, asks for or points at the player's own game files and starts the server, documented in [docs/hosting.md](docs/hosting.md).
+A player's idea (#suggestions). `horizon-server` already runs headless; left: an install script (Linux/macOS shell, Windows PowerShell) that fetches the signed release, checks it, asks for or points at the player's own game files and starts the server, documented in [docs/hosting.md](docs/hosting.md).
 
 </details>
 
@@ -496,7 +494,7 @@ Small mods written as scripts, in the style of KubeJS, with no compiler.
 
 Waits for native mods to settle: a script layer over the native hook points is to be designed.
 
-More: [docs/native-mods.md](docs/native-mods.md)
+More: [docs/modding/src/how-to/native-mods.md](docs/modding/src/how-to/native-mods.md)
 
 </details>
 
@@ -506,7 +504,7 @@ The community mod Orbital Laser, made for a fork of Horizon, running on the norm
 
 <details><summary>Technical</summary>
 
-A native port (a horizon-mixins bundle, docs/native-mods.md) of [https://github.com/Stink-O/orbital-laser](https://github.com/Stink-O/orbital-laser) (MIT), which today runs through its author's fork. Tested in the game, and listed in the registry.
+A native port (a horizon-mixins bundle, docs/modding/src/how-to/native-mods.md) of [https://github.com/Stink-O/orbital-laser](https://github.com/Stink-O/orbital-laser) (MIT), which today runs through its author's fork. Tested in the game, and listed in the registry.
 
 </details>
 
@@ -518,7 +516,7 @@ Built-in versions of the client mods players ask for: block info on hover, a wor
 
 Done: a mod list and menu, minimap, zoom, keystrokes, an FPS counter and a recipe viewer, as native mods (horizon-mods/native/). Asked for: an angled world map that shows hills, overhangs and caves, inventory tweaks (drag and scroll to move items), block info tooltips and schematic overlays.
 
-More: [docs/extras.md](docs/extras.md) · [docs/native-mods.md](docs/native-mods.md)
+More: [docs/extras.md](docs/extras.md) · [docs/modding/src/how-to/native-mods.md](docs/modding/src/how-to/native-mods.md)
 
 </details>
 
@@ -540,7 +538,7 @@ Hear nearby players talk, as with the voice chat mods of other Minecraft version
 
 <details><summary>Technical</summary>
 
-A native mod ([docs/native-mods.md](docs/native-mods.md)). It needs a way to carry voice between players and an audio path in the game before anything can be built.
+A native mod ([docs/modding/src/how-to/native-mods.md](docs/modding/src/how-to/native-mods.md)). It needs a way to carry voice between players and an audio path in the game before anything can be built.
 
 </details>
 
@@ -552,7 +550,7 @@ Every past and future Minecraft version prepared for Horizon automatically. When
 
 <details><summary>Technical</summary>
 
-The port pipeline ([docs/version-ports.md](docs/version-ports.md), `tools/version_port.py`) detects a release, prepares it, diffs its classes against the pinned 26.3, regenerates the data-driven tables, runs every parity harness on it and writes a port report that becomes issues. The goal is as little human work as possible for any version, past or future. Detection and the first slices are merged; the scheduled agent that runs it every day isn't installed yet. Two versions in one build are out of scope.
+The port pipeline ([docs/version-ports.md](docs/version-ports.md), `tools/version_port.py`) detects a release, prepares it, diffs its classes against the pinned game version, regenerates the data-driven tables, runs every parity harness on it and writes a port report that becomes issues. The goal is as little human work as possible for any version, past or future. Detection and the first slices are merged; the scheduled agent that runs it every day isn't installed yet. Two versions in one build are out of scope.
 
 More: [#4758](https://github.com/horizon-rust/horizon/issues/4758)
 
@@ -596,7 +594,7 @@ Villages and fights behaving as in vanilla: iron golems defending villages, vill
 
 <details><summary>Technical</summary>
 
-Villages: iron golem village goals, villager memories across saves, villager age, job-site claiming on dedicated servers, flower offers ([#1639](https://github.com/horizon-rust/horizon/issues/1639) is one report). Combat: the mobs' `attack_knockback` attribute, mace smash logic, the hit knockback source on the host, the fire burnout biome tag. Each is checked against vanilla by a harness ([docs/rust-parity.md](docs/rust-parity.md)).
+Villages: iron golem village goals, villager memories across saves, villager age, job-site claiming on dedicated servers, flower offers ([#1639](https://github.com/horizon-rust/horizon/issues/1639) is one report). Combat: the mobs' `attack_knockback` attribute, mace smash logic, the hit knockback source on the host, the fire burnout biome tag. Each is checked against vanilla by a harness.
 
 </details>
 
@@ -674,7 +672,7 @@ Screen readers read the launcher's buttons, lists and settings, and every part o
 
 <details><summary>Technical</summary>
 
-Issue [#4537](https://github.com/horizon-rust/horizon/issues/4537): the launcher is GPUI (not Electron), so it exposes nothing to UI Automation, NSAccessibility or AT-SPI yet. Needs an accessibility tree from GPUI (an AccessKit bridge) and a role and label on each widget.
+Issue [#4537](https://github.com/horizon-rust/horizon/issues/4537): the launcher is GPUI (not Electron), so it exposes nothing to UI Automation, NSAccessibility or AT-SPI yet. Needs an accessibility tree from GPUI (an AccessKit bridge) and a role and label on each widget. Accessible control names and roles landed in [#23908](https://github.com/horizon-rust/horizon/issues/23908) and [#24813](https://github.com/horizon-rust/horizon/issues/24813); keyboard focus fixes continue.
 
 </details>
 
@@ -762,7 +760,7 @@ Install Horizon on NixOS through a Nix flake.
 
 <details><summary>Technical</summary>
 
-A player's idea (#horizon-ideas). The launcher's AppImage ships with each launcher release ([packaging/linux/appimage.sh](packaging/linux/appimage.sh)): one file with the libraries GPUI needs, which replaces itself when it updates. A flake.nix packaging the release binaries with their runtime libraries (Vulkan loader, X11/Wayland, ALSA) is still missing, the way horizon-parity's NixOS setup runs them today.
+A player's idea (#suggestions). The launcher's AppImage ships with each launcher release ([packaging/linux/appimage.sh](packaging/linux/appimage.sh)): one file with the libraries GPUI needs, which replaces itself when it updates. A flake.nix packaging the release binaries with their runtime libraries (Vulkan loader, X11/Wayland, ALSA) is still missing, the way horizon-parity's NixOS setup runs them today.
 
 </details>
 
@@ -786,7 +784,7 @@ An optional look for the game's own menus and options that matches the Horizon l
 
 <details><summary>Technical</summary>
 
-A player's idea (#horizon-ideas). A built-in resource pack or a Horizon setting that restyles the title, pause and options screens with the launcher's design tokens (crates/horizon-theme), following [docs/design-system.md](docs/design-system.md); off by default because it changes the vanilla look.
+A player's idea (#suggestions). A built-in resource pack or a Horizon setting that restyles the title, pause and options screens with the launcher's design tokens (crates/horizon-theme), following [docs/design-system.md](docs/design-system.md); off by default because it changes the vanilla look.
 
 </details>
 

@@ -24,17 +24,21 @@ method-by-method reading misses:
   reaches;
 - class: a whole vanilla class nothing ports while most of its package is ported (a renderer, a sound
   instance, a goal: the game reaches those by registration, so no call graph shows them);
+- float: a port that spells a float literal its vanilla method widens to double (`0.3F` in a double sum is
+  0.30000001192092896) as the double 0.3;
 - drift: a port that never names what its vanilla method uses: a sound, particle, item, block, effect or
   game event, or a rare number (a missing sound or a changed constant);
-- stale: a citation whose class or method doesn't exist in the pinned version;
+- stale: a citation whose own vanilla class exists but whose method doesn't, on it or a supertype
+  (a rename candidate); a class the pinned version has never heard of is skipped, not reported;
 - unported: vanilla methods with no port, ranked by how many vanilla methods call them.
 
     python3 tools/port_ledger.py build                         # index into .local/port-ledger/ledger.json
     python3 tools/port_ledger.py where KineticWeapon.damageEntities
     python3 tools/port_ledger.py where ShulkerBulletRenderer   # a whole class
-    python3 tools/port_ledger.py what crates/horizon-client/src/game/spear.rs:150
+    python3 tools/port_ledger.py what crates/horizon-client/src/game/items/spear.rs:150
     python3 tools/port_ledger.py class Shulker                 # every method: ported where, or not
     python3 tools/port_ledger.py issue 3123                    # the classes, code and gaps a report points at
+    python3 tools/port_ledger.py blame blaze v                 # what computes a field a parity trace shows differ
     python3 tools/port_ledger.py check [--base origin/main]    # what a branch touches, gaps it opens and closes
     python3 tools/port_ledger.py coverage [--package world/entity] [--depth 3]
     python3 tools/port_ledger.py gaps [--kind seam] [--package world/entity] [--limit 50]
@@ -42,25 +46,35 @@ method-by-method reading misses:
     python3 tools/port_ledger.py diff OTHER/ledger.json        # against another build
     python3 tools/port_ledger.py todo [--package world/entity] # the next methods with no answer
 
-Add --json to any query for machine output. `build` reads the game jar (the lab's or the launcher's; --jar,
---no-jar) and the lab's decompiled sources (.local/minecraft/<version>/sources/{client,server},
-tools/lab.py decompile; --sources takes any directory of decompiled Java). Queries read the last build;
-`build` again after pulling. docs/port-ledger.md has the details.
+Add --json to any query for machine output, before or after the query's name. `build` reads the game jar
+(the lab's or the launcher's; --jar, --no-jar) and the lab's decompiled sources
+(.local/minecraft/<version>/sources/{client,server}, tools/lab.py decompile; --sources takes any directory
+of decompiled Java). Queries read the last build; `build` again after pulling. docs/port-ledger.md has the
+details.
 """
 
 import argparse
 import bisect
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+import functools
+import gc
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+try:
+    import lab
+except ImportError:
+    from . import lab
 
 ROOT = Path(os.environ.get("PORT_LEDGER_ROOT") or Path(__file__).resolve().parents[1])
 OUT = Path(os.environ.get("PORT_LEDGER_OUT") or ROOT / ".local" / "port-ledger")
@@ -118,8 +132,6 @@ SKIP_PACKAGES = (
 
 CITE = re.compile(r"\b([A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*)(?:(?:\.|::|#)([A-Za-z_][A-Za-z0-9_]*))?")
 JAVA_CLASS = re.compile(r"\b(class|interface|enum|record|@interface)\s+([A-Za-z_]\w*)")
-JAVA_EXTENDS = re.compile(r"\bextends\s+([\w.]+)")
-JAVA_IMPLEMENTS = re.compile(r"\bimplements\s+([\w.,\s<>?]+)")
 JAVA_METHOD = re.compile(r"\b([A-Za-z_]\w*)\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?:throws\s+[\w.,\s]+)?$")
 JAVA_CALL = re.compile(r"(?:\b([A-Za-z_]\w*)\s*(?:\.|::)\s*|(\.|::)\s*)?\b([a-z][A-Za-z0-9_]*)\s*\(")
 JAVA_METHOD_REF = re.compile(r"\b([A-Za-z_]\w*)::([a-z]\w*)\b")
@@ -129,6 +141,7 @@ JAVA_ID = re.compile(r"\b(" + "|".join(sorted(ID_HOLDERS)) + r")\.([A-Z][A-Z0-9_
 NUMBER = re.compile(r"(?<![\w.])-?(?:0[xX][0-9a-fA-F_]+|\d[\d_]*\.\d[\d_]*(?:[eE][-+]?\d+)?|\d[\d_]*(?:[eE][-+]?\d+)?)"
                     r"(?:_?(?:f32|f64|i32|i64|u8|u16|u32|u64|usize|isize|[fFdDL]))?(?![\w.])")
 RUST_FN = re.compile(r"\bfn\s+([A-Za-z_]\w*)")
+RUST_ATTR_PREFIX = re.compile(r"^(?:#\[[^\]]*\]\s*)+")
 RUST_IMPL = re.compile(r"^\s*(?:unsafe\s+)?impl\b(?:\s*<.*?>)?\s+(?:(?:[\w:]+)(?:<.*?>)?\s+for\s+)?([\w:]+)")
 RUST_TRAIT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)")
 RUST_MOD = re.compile(r"(?:^|\]\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*$")
@@ -201,6 +214,44 @@ def blank_java(text):
     return "".join(out), strings
 
 
+def _decode_rust_string(raw, byte=False):
+    """Value of an ordinary (non-raw) Rust string literal's contents, escapes decoded.
+
+    Interning by value makes "a", "\\x61" and r"a" the same string while r"\\x61"
+    stays distinct. Invalid escapes, which Rust rejects, are kept verbatim so they
+    cannot alias a real value."""
+    if "\\" not in raw:
+        return raw
+    simple = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", "'": "'", '"': '"'}
+    out, i, n = [], 0, len(raw)
+    while i < n:
+        if raw[i] != "\\" or i + 1 >= n:
+            out.append(raw[i])
+            i += 1
+            continue
+        e = raw[i + 1]
+        if e in simple:
+            out.append(simple[e])
+            i += 2
+        elif e == "x" and re.fullmatch(r"[0-9a-fA-F]{2}", raw[i + 2:i + 4]):
+            out.append(chr(int(raw[i + 2:i + 4], 16)))
+            i += 4
+        elif e == "u" and not byte and (m := re.match(r"u\{([0-9a-fA-F_]+)\}", raw[i + 1:])):
+            try:
+                out.append(chr(int(m.group(1).replace("_", ""), 16)))
+            except ValueError:
+                out.append(raw[i:i + 1 + m.end()])
+            i += 1 + m.end()
+        elif e == "\n":  # line continuation skips the newline and leading whitespace
+            i += 2
+            while i < n and raw[i] in " \t\r\n":
+                i += 1
+        else:
+            out.append(raw[i:i + 2])
+            i += 2
+    return "".join(out)
+
+
 def blank_rust(text):
     """Like blank_java for Rust: line and block comments (nested), strings, raw strings, char literals but
     not lifetimes. Also gives the comments as (line, text)."""
@@ -253,7 +304,7 @@ def blank_rust(text):
             j = start + 1
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
-            strings.append((i, text[start + 1:j]))
+            strings.append((i, _decode_rust_string(text[start + 1:j], byte=c == "b")))
             for k in range(i, min(j + 1, n)):
                 if out[k] != "\n":
                     out[k] = " "
@@ -291,8 +342,11 @@ def line_of(starts, offset):
     return lo + 1
 
 
-def number_token(raw):
-    """A numeric literal's value as a canonical token, or None for a trivial one."""
+def number_token(raw, argb=True):
+    """A numeric literal's value as a canonical token, or None for a trivial one.
+
+    `argb` folds an int in 2**31..2**32 to its signed form (a colour constant);
+    a float or double constant is no colour, however large."""
     s = raw.replace("_", "")
     if re.match(r"-?0[xX]", s):
         s = re.sub(r"(i32|i64|u8|u16|u32|u64|usize|isize|L)$", "", s)
@@ -302,6 +356,9 @@ def number_token(raw):
             return None
         s = str(int(v))
     else:
+        # A floating literal (a point, an exponent or a float suffix) is no colour, from either side's source.
+        if re.search(r"[.eE]|(f32|f64|[fFdD])$", s):
+            argb = False
         s = re.sub(r"(f32|f64|i32|i64|u8|u16|u32|u64|usize|isize|[fFdDL])$", "", s)
     try:
         v = float(s)
@@ -309,7 +366,7 @@ def number_token(raw):
         return None
     if not math.isfinite(v) or abs(v) >= 1e9 and not v.is_integer():
         return None  # NaN, infinities, Float.MAX_VALUE
-    if v.is_integer() and 2 ** 31 <= v < 2 ** 32:
+    if argb and v.is_integer() and 2 ** 31 <= v < 2 ** 32:
         v -= 2 ** 32  # an ARGB colour: Java's int is Rust's u32 (0xFF000000 is -16777216)
         s = str(int(v))
     if not v.is_integer() and any(abs(v * k / math.pi - round(v * k / math.pi)) < 1e-5 and round(v * k / math.pi) != 0
@@ -331,6 +388,7 @@ def canonical_float(v):
 
 
 MAP_DIR = ROOT / "tools" / "port_map"
+MAP_STALE_BASELINE = MAP_DIR / "known-stale.txt"
 # Why a vanilla method or class needs no port of its own (`skip:<reason>` in the verdict map).
 SKIP_REASONS = {
     "java": "Java plumbing Rust doesn't need: codecs, builders, collections, caches, JIT-minded optimisations",
@@ -403,13 +461,51 @@ def id_tokens_from_string(s):
 # ---- Java ---------------------------------------------------------------------------------------------
 
 
+def strip_generics(text):
+    """`text` without its `<...>` type arguments and type-parameter bounds (balanced, nested)."""
+    out, depth = [], 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return "".join(out)
+
+
+def java_supertypes(header):
+    """Every supertype a class header names, generics stripped: the superclass plus all interfaces.
+
+    A type-parameter bound (`class Foo<T extends Bar> extends Baz`) must not shadow the real extends
+    clause, and an interface may extend several interfaces (`extends A, B`)."""
+    header = strip_generics(header)
+    names = []
+    for keyword in ("extends", "implements"):
+        m = re.search(r"\b" + keyword + r"\b", header)
+        if not m:
+            continue
+        clause = header[m.end():]
+        stop = re.search(r"\b(?:extends|implements|permits)\b", clause)
+        if stop:
+            clause = clause[:stop.start()]
+        clause = clause.split("(", 1)[0]  # a record components list comes before implements
+        names += [n.strip() for n in clause.split(",") if re.fullmatch(r"[\w.$]+", n.strip())]
+    return names
+
+
+class ParseFailure(list):
+    """An input parser could not read its file, so its empty result must not be cached."""
+
+
 def parse_java(path_and_root):
     path, root = path_and_root
     rel = os.path.relpath(path, root).replace(os.sep, "/")
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return []
+        # `parsed` treats this marker as a transient read failure and deliberately leaves the content key uncached.
+        return ParseFailure()
     code, strings = blank_java(text)
     starts = line_starts(text)
     package = (re.search(r"^\s*package\s+([\w.]+)\s*;", code, re.M) or [None, ""])[1].replace(".", "/")
@@ -444,12 +540,7 @@ def parse_java(path_and_root):
                     "outer": outer["path"] if outer else None,
                     "fields": {},
                 }
-                ext = JAVA_EXTENDS.search(header_one)
-                if ext:
-                    cls["extends"].append(ext.group(1).split("<")[0])
-                imp = JAVA_IMPLEMENTS.search(header_one)
-                if imp:
-                    cls["extends"] += [p.strip().split("<")[0] for p in re.split(r",(?![^<]*>)", imp.group(1)) if p.strip()]
+                cls["extends"] += java_supertypes(header_one)
                 if m.group(1) == "record":
                     cls["fields"].update({v: t.split(".")[-1] for t, v in JAVA_TYPED.findall(header_one.split("(", 1)[-1])})
                     for field in re.findall(r"\b([a-z]\w*)\s*(?:,|\)\s*(?:implements|$))", header_one.split("(", 1)[-1]):
@@ -612,7 +703,8 @@ def parse_class_bytes(item):
         if access & 0x1000 and not owner.startswith("lambda$") or mname in ("$values", "values", "valueOf"):
             continue  # synthetic, and an enum's generated members
         m = cls["methods"].setdefault(target, {"name": target, "lines": [], "calls": set(), "tokens": set(),
-                                               "client": False, "size": 0, "touches": set()})
+                                               "client": False, "size": 0, "touches": set(), "promoted": set(),
+                                               "sets": set()})
         if code is None:
             m["abstract"] = not m["size"]
             continue
@@ -630,6 +722,11 @@ def parse_class_bytes(item):
             m["accessor"] = False
         for t in toks:
             op, _, rest = t.partition(" ")
+            if op in ("179", "181"):
+                # putstatic, putfield: the state it writes (`blame`).
+                fm = re.match(r"m:([\w/$]+)\.([\w$]+?)(?:L[\w/$]+;|\[.*|[BCDFIJSZ])$", rest)
+                if fm:
+                    m["sets"].add(fm.group(1).rsplit("/", 1)[-1] + "." + fm.group(2))
             if op in INVOKES and rest.startswith("m:"):
                 ref = rest[2:]
                 owner_cls, _, member = ref.partition(".")
@@ -668,13 +765,22 @@ def parse_class_bytes(item):
                 elif rest.startswith("f:"):
                     import struct as _s
                     v = _s.unpack(">f", bytes.fromhex(rest[2:]))[0]
-                    t2 = number_token(canonical_float(v))
+                    t2 = number_token(canonical_float(v), argb=False)
                     if t2:
                         m["tokens"].add(t2)
                 elif rest.startswith("d:"):
                     import struct as _s
                     v = _s.unpack(">d", bytes.fromhex(rest[2:]))[0]
-                    t2 = number_token(canonical_float(v))
+                    # A float literal widened to double (`vec.add(0.0, -0.04F, 0.0)`): javac folds it to the
+                    # float's value as a double, -0.03999999910593033, not -0.04. A double literal (0.04D)
+                    # is no float, and one a float holds exactly (0.5) is the same either way.
+                    if math.isfinite(v) and 1e-30 < abs(v) < 1e30 and _s.unpack(">f", _s.pack(">f", v))[0] == v:
+                        # The float's shortest spelling (0.04F): a double literal of it is another number.
+                        spelled = next(t for t in (f"{v:.{p}g}" for p in range(1, 10))
+                                       if _s.unpack(">f", _s.pack(">f", float(t)))[0] == v)
+                        if float(spelled) != v:
+                            m["promoted"].add(canonical_float(float(spelled)).lstrip("-"))  # `y - 0.04`: no sign
+                    t2 = number_token(canonical_float(v), argb=False)
                     if t2:
                         m["tokens"].add(t2)
                 elif rest.startswith(("i:", "l:")):
@@ -689,14 +795,17 @@ def parse_class_bytes(item):
         m["calls"] = sorted(m["calls"])
         m["tokens"] = sorted(m["tokens"])
         m["touches"] = sorted(m["touches"])
+        m["promoted"] = sorted(m["promoted"])
+        m["sets"] = sorted(m["sets"])
     return cls
 
 
 def default_jars():
     lock = json.loads((ROOT / "research-lock.json").read_text()) if (ROOT / "research-lock.json").exists() else {}
-    version = str((lock.get("minecraft") or {}).get("version") or lock.get("version") or "26.3")
+    version = str((lock.get("minecraft") or {}).get("version") or lock.get("version") or lab.VERSION)
     home = Path.home()
-    candidates = sorted((ROOT / ".local" / "minecraft" / version).glob("*.jar")) + [
+    directory = ROOT / ".local" / "minecraft" / version
+    candidates = sorted((directory / "jars").glob("*.jar")) + sorted(directory.glob("*.jar")) + [
         home / "Library/Application Support/minecraft/versions" / version / f"{version}.jar",
         home / ".minecraft/versions" / version / f"{version}.jar",
         Path(os.environ.get("APPDATA", "")) / ".minecraft/versions" / version / f"{version}.jar",
@@ -707,8 +816,37 @@ def default_jars():
 # ---- Rust ---------------------------------------------------------------------------------------------
 
 
+def rust_path(path, root=None):
+    """Keep ledger paths as UTF-8 strings; round-trip Git's bytes for POSIX file access."""
+    if os.name != "nt":
+        path = os.fsdecode(path.encode("utf-8", errors="surrogateescape"))
+    return (ROOT if root is None else Path(root)) / path
+
+
+RUST_PATH_TYPE = re.compile(r"([A-Za-z_]\w*)\s*(?:<[^<>]*>)?$")
+RUST_RECEIVER = re.compile(r"([A-Za-z_]\w*(?:\s*\.\s*[a-z_]\w*)*)$")
+
+
+def receiver_text(body, end, generics=False):
+    """The end of `body[:end]` that the two patterns above can match, and the character before it.
+
+    Searching the whole body for a pattern that must end at `end` retries at every earlier name, which made one
+    long function cost the square of its length."""
+    while end and body[end - 1].isspace():
+        end -= 1
+    start = end
+    if generics and start and body[start - 1] == ">":
+        start -= 1
+        while start and body[start - 1] not in "<>":
+            start -= 1
+        start = max(0, start - 1)
+    while start and (body[start - 1] in "._" or body[start - 1].isalnum() or body[start - 1].isspace()):
+        start -= 1
+    return body[max(0, start - 1):end]
+
+
 def parse_rust(path):
-    text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+    text = rust_path(path).read_text(encoding="utf-8", errors="replace")
     code, comments, strings = blank_rust(text)
     starts = line_starts(text)
     lines_raw = text.split("\n")
@@ -729,6 +867,7 @@ def parse_rust(path):
             paren = max(0, paren - 1)
         elif c == "{":
             header = " ".join(code[seg_start:i].split())
+            header_no_attr = RUST_ATTR_PREFIX.sub("", header)
             m = RUST_FN.search(header)
             impl_type = next((s[1] for s in reversed(scopes) if s[0] in ("impl", "trait")), None)
             if m and "=" not in header[:m.start()]:
@@ -754,15 +893,15 @@ def parse_rust(path):
                 }
                 fns.append(fn)
                 scopes.append(("fn", fn))
-            elif RUST_IMPL.match(header) and "fn " not in header:
-                scopes.append(("impl", RUST_IMPL.match(header).group(1).split("::")[-1]))
-                pair = RUST_IMPL_FOR.match(header)
+            elif RUST_IMPL.match(header_no_attr) and "fn " not in header_no_attr:
+                scopes.append(("impl", RUST_IMPL.match(header_no_attr).group(1).split("::")[-1]))
+                pair = RUST_IMPL_FOR.match(header_no_attr)
                 if pair:
                     trait_impls.append((pair.group(1).split("::")[-1], pair.group(2).split("::")[-1]))
             elif RUST_STRUCT.search(header) and "fn " not in header and not any(s[0] == "fn" for s in scopes):
                 scopes.append(("struct", (RUST_STRUCT.search(header).group(1), i)))
-            elif RUST_TRAIT.match(header):
-                scopes.append(("trait", RUST_TRAIT.match(header).group(1)))
+            elif RUST_TRAIT.match(header_no_attr):
+                scopes.append(("trait", RUST_TRAIT.match(header_no_attr).group(1)))
             elif RUST_MOD.match(header):
                 scopes.append(("mod", RUST_MOD.match(header).group(1)))
             else:
@@ -819,19 +958,41 @@ def parse_rust(path):
             if body[m.start(1) + len(name):m.start(1) + len(name) + 1] == "!":
                 continue
             calls.add(name)
+        # Float literals by the type their line gives them: `0.2_f32` and `f64::from(0.2_f32)` are a float's
+        # value, a bare `0.2` on a line that names f64 (or none) a double's.
+        f32s, f64s = set(), set()
+        for m in NUMBER.finditer(body):
+            lit = m.group(0)
+            if "." not in lit or lit.lower().startswith(("0x", "-0x")):
+                continue
+            try:
+                spelled = canonical_float(float(re.sub(r"_?(f32|f64|[fFdD])$", "", lit).replace("_", ""))).lstrip("-")
+            except ValueError:
+                continue
+            digits = len(re.sub(r"[^0-9]", "", re.split(r"[eE]", lit)[0]).strip("0"))
+            if lit.endswith("f32") or digits > 7:
+                # 0.2_f32, or the widened value written out (0.800000011920929, 9.9999997e-6).
+                f32s.add(spelled)
+                continue
+            line_text = body[body.rfind("\n", 0, m.start()) + 1:body.find("\n", m.end()) % (len(body) + 1)]
+            if lit.endswith("f64") or "f32" not in line_text and "next_float(" not in line_text:
+                f64s.add(spelled)
+            else:
+                f32s.add(spelled)
+        fn["f32"], fn["f64"] = sorted(f32s), sorted(f64s)
         # Typed calls: the receiver's type through self, params, lets and struct fields (resolved in build,
         # once every file's structs are known): [receiver path, method] with the path's root and fields.
         lets = {v: (core_type(t) if t else ty) for v, t, ty in RUST_LET.findall(body)}
         typed = []
         for m in RUST_METHOD_CALL.finditer(body):
             sep, name = m.group(1), m.group(2)
-            before = body[:m.start()].rstrip()
             if sep == "::":
-                tm = re.search(r"([A-Za-z_]\w*)\s*(?:<[^<>]*>)?$", before)
+                tm = RUST_PATH_TYPE.search(receiver_text(body, m.start(), generics=True))
                 if tm and (tm.group(1)[0].isupper()):
                     typed.append([[tm.group(1)], name])
                 continue
-            rm = re.search(r"([A-Za-z_]\w*(?:\s*\.\s*[a-z_]\w*)*)$", before)
+            before = receiver_text(body, m.start())
+            rm = RUST_RECEIVER.search(before)
             if not rm:
                 continue
             start = rm.start()
@@ -894,6 +1055,21 @@ def parse_rust(path):
         fn.pop("body", None)
         fn.pop("body_end", None)
     consts = {}
+    float_consts = {}  # NAME -> {"f32": [...], "f64": [...]}: what a fn naming it holds, for `float` gaps
+    for m in re.finditer(r"\b(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:\s*([^=;]+)=\s*([^;]+);", code):
+        floats = {"f32": [], "f64": []}
+        for n in NUMBER.finditer(m.group(3)):
+            lit = n.group(0)
+            if "." in lit and not lit.lower().startswith(("0x", "-0x")):
+                try:
+                    v = canonical_float(float(re.sub(r"_?(f32|f64|[fFdD])$", "", lit).replace("_", ""))).lstrip("-")
+                except ValueError:
+                    continue
+                digits = len(re.sub(r"[^0-9]", "", re.split(r"[eE]", lit)[0]).strip("0"))
+                is32 = lit.endswith("f32") or digits > 7 or "f32" in m.group(2) and not lit.endswith("f64")
+                floats["f32" if is32 else "f64"].append(v)
+        if floats["f32"] or floats["f64"]:
+            float_consts[m.group(1)] = floats
     for m in re.finditer(r"\b(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:\s*[^=;]+=\s*([^;]+);", code):
         toks = set()
         for n in NUMBER.finditer(m.group(2)):
@@ -906,12 +1082,13 @@ def parse_rust(path):
         if toks:
             consts[m.group(1)] = sorted(toks)
     return {"file": path, "fns": fns, "file_comments": file_comments, "structs": structs, "trait_impls": trait_impls,
-            "consts": consts, "struct_lines": struct_lines}
+            "consts": consts, "float_consts": float_consts, "struct_lines": struct_lines}
 
 
 def rust_files():
-    out = subprocess.run(["git", "ls-files", "crates/*.rs", "launcher/*.rs"], cwd=ROOT, capture_output=True, text=True).stdout
-    return [f for f in out.split() if f.endswith(".rs")]
+    out = subprocess.run(["git", "ls-files", "-z", "crates/*.rs", "launcher/*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    return [f for f in out.split("\0") if f.endswith(".rs")]
 
 
 # ---- Build --------------------------------------------------------------------------------------------
@@ -919,7 +1096,7 @@ def rust_files():
 
 def default_sources():
     lock = json.loads((ROOT / "research-lock.json").read_text()) if (ROOT / "research-lock.json").exists() else {}
-    version = (lock.get("minecraft") or {}).get("version") or lock.get("version") or "26.3"
+    version = (lock.get("minecraft") or {}).get("version") or lock.get("version") or lab.VERSION
     base = ROOT / ".local" / "minecraft" / str(version) / "sources"
     return [str(base / side) for side in ("client", "server") if (base / side).is_dir()]
 
@@ -928,6 +1105,7 @@ class Vanilla:
     """The decompiled classes: simple-name lookup (with `Outer.Inner`), supertypes, methods."""
 
     def __init__(self, classes):
+        self.lineages = {}
         self.classes = {c["path"]: c for c in classes}
         self.by_simple = defaultdict(set)
         for c in classes:
@@ -966,22 +1144,40 @@ class Vanilla:
         top = [c for c in cands if "$" not in c and c.startswith("net/minecraft/")]
         return top[0] if len(top) == 1 else None
 
-    def lineage(self, path, limit=12):
-        """The class and its supertypes, nearest first."""
+    def resolve_type(self, name, near=None):
+        """The index path a supertype name means: a jar path, a qualified name, or `Outer.Inner`."""
+        if name in self.classes:
+            return name
+        name = strip_generics(name).replace("$", ".").strip()
+        if name in self.classes:
+            return name
+        parts = name.split(".")
+        first = next((i for i, part in enumerate(parts) if part[:1].isupper()), len(parts))
+        if first < len(parts):
+            path = "/".join(parts[:first] + ["$".join(parts[first:])])
+            if path in self.classes:
+                return path
+        return self.resolve(name, near=near)
+
+    def lineage(self, path, limit=None):
+        """The class and all its supertypes, nearest first. No depth cap unless one is given: a method
+        deep in the hierarchy is still inherited, so stale detection must not stop before it."""
+        if limit is None:
+            if path not in self.lineages:
+                self.lineages[path] = self.walk_lineage(path, None)
+            return self.lineages[path]
+        return self.walk_lineage(path, limit)
+
+    def walk_lineage(self, path, limit):
         out, todo, seen = [], [path], set()
-        while todo and len(out) < limit:
+        while todo and (limit is None or len(out) < limit):
             p = todo.pop(0)
             if p in seen or p not in self.classes:
                 continue
             seen.add(p)
             out.append(p)
             for sup in self.classes[p]["extends"]:
-                if sup in self.classes:
-                    todo.append(sup)
-                    continue
-                r = self.resolve(sup.split(".")[-1] if "." not in sup or sup.startswith(("net.", "com.")) else sup, near=p)
-                if not r and "." in sup:
-                    r = self.resolve(sup.rsplit(".", 1)[-1], near=p)
+                r = self.resolve_type(sup, near=p)
                 if r:
                     todo.append(r)
         return out
@@ -1075,6 +1271,10 @@ def harness_coverage(van, methods, fns, edges, known):
             seen |= frontier
         return seen
 
+    ported_by = defaultdict(list)  # fn -> (place in `known`, vanilla method)
+    for at, (k, fids) in enumerate(known.items()):
+        for f in fids:
+            ported_by[f].append((at, k))
     covered = defaultdict(list)
     for path in sorted((ROOT / "tools").glob("test_*_parity.py")):
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -1087,30 +1287,122 @@ def harness_coverage(van, methods, fns, edges, known):
         rfns = rust_reach([f for n in fixtures for f in fixture_fns[n]])
         words = set(re.findall(r"\b[A-Z]\w+", text + "".join(oracles[n].read_text(encoding="utf-8", errors="replace") for n in names)))
         harness_name = path.stem.removeprefix("test_").removesuffix("_parity")
-        for k, fids in known.items():
-            if not fids & rfns:
-                continue
+        for _, k in sorted({at for f in rfns for at in ported_by.get(f, ())}):
             simple = methods[k]["class"].rsplit("/", 1)[-1] if k in methods else ""
             if k in vkeys or simple.split("$")[0] in words:
                 covered[k].append(harness_name)
     return dict(covered)
 
 
+def file_digest(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def parser_digest():
+    """What a parsed result depends on besides its input: this script, the class reader and the Python version."""
+    here = Path(__file__).resolve()
+    return [*(file_digest(here.with_name(name)) for name in (here.name, "class_index.py", "modified_utf8.py")), sys.version]
+
+
+def parsed_dir():
+    """Where `build` keeps what it parsed out of each input file, so that only changed files are parsed again."""
+    return Path(os.environ.get("PORT_LEDGER_PARSED") or OUT / "parsed")
+
+
+def parsed(kind, items, key, parse):
+    """`parse(missing)`'s results for `items`, in order, the unchanged ones from the last build.
+
+    `key(item)` holds everything an item's result depends on. The store keeps this build's items only."""
+    inputs = [(key(item), item) for item in items]
+    store = parsed_dir() / f"{kind}.pickle"
+    version, known = parser_digest(), {}
+    try:
+        with open(store, "rb") as f:
+            stored, entries = pickle.load(f)
+        if stored == version:
+            known = entries
+    except Exception:
+        pass  # no store, or a damaged one (which can raise nearly anything): parse everything
+    missing = [(k, item) for k, item in inputs if k not in known]
+    failed = set()
+    values = {}
+    if missing:
+        for (k, _), value in zip(missing, parse([item for _, item in missing])):
+            if isinstance(value, ParseFailure):
+                # A transient read failure must be retried on the next build, even when the file's content key is
+                # unchanged. Callers receive the parser's empty result shape while this build continues.
+                failed.add(k)
+                values[k] = []
+            else:
+                known[k] = value
+                values[k] = value
+    results = {k: values[k] if k in values else known[k] for k, _ in inputs}
+    if missing or len(results) != len(known):
+        # A file saved since its key was taken may have been parsed with its new content: not kept under the old key.
+        changed = {k for k, item in missing if key(item) != k}
+        # Written before `build` links the results, which changes them in place. Failed reads are omitted so they retry.
+        write_store(store, (version, {k: v for k, v in results.items() if k not in changed and k not in failed}))
+    return list(results.values())
+
+
+def write_store(store, content):
+    """Replaces the store, or leaves it: a build doesn't need it (Windows refuses while another build reads it)."""
+    written = None
+    try:
+        store.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=store.parent, delete=False) as f:
+            written = f.name
+            pickle.dump(content, f, pickle.HIGHEST_PROTOCOL)
+        os.replace(written, store)
+    except OSError as error:
+        print(f"Could not keep the parsed files for the next build: {error}", file=sys.stderr)
+        if written:
+            Path(written).unlink(missing_ok=True)
+
+
 def build(sources, jars, jobs):
+    """Builds and writes the ledger. The millions of objects it links all live until the end, so Python's cycle
+    collector only walks them again and again (40% of a build): it is off meanwhile."""
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return link(sources, jars, jobs)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def link(sources, jars, jobs):
     if not sources and not jars:
         sys.exit("No vanilla code: run `python3 tools/lab.py decompile`, or pass --sources DIR / --jar JAR.")
-    src_classes = []
-    with ProcessPoolExecutor(max_workers=jobs) as pool:
-        if sources:
-            for chunk in pool.map(parse_java, java_files(sources), chunksize=64):
-                src_classes.extend(chunk)
-        bc_classes = []
-        seen_bc = set()
+
+    def each(parse, chunksize):
+        """Parses a few items here, and more in a pool: starting one takes longer than a few files."""
+        def run(items):
+            if len(items) <= 2 * chunksize:
+                return [parse(item) for item in items]
+            with ProcessPoolExecutor(max_workers=jobs) as pool:
+                return list(pool.map(parse, items, chunksize=chunksize))
+        return run
+
+    java = parsed("java", java_files(sources), lambda item: (*item, file_digest(item[0])), each(parse_java, 64))
+    src_classes = [c for chunk in java for c in chunk]
+
+    def read_jars(_):
+        classes, seen = [], set()
         for jar in jars:
-            entries = [e for e in jar_entries(jar) if e[0] not in seen_bc]
-            seen_bc.update(e[0] for e in entries)
-            bc_classes += [c for c in pool.map(parse_class_bytes, entries, chunksize=64) if c]
-        rust = list(pool.map(parse_rust, rust_files(), chunksize=8))
+            entries = [e for e in jar_entries(jar) if e[0] not in seen]
+            seen.update(e[0] for e in entries)
+            classes += [c for c in each(parse_class_bytes, 64)(entries) if c]
+        return [classes]
+
+    bc_classes = parsed("jar", [jars] if jars else [], lambda jars: tuple(map(file_digest, jars)), read_jars)
+    bc_classes = bc_classes[0] if bc_classes else []
+    rust = parsed("rust", rust_files(), lambda path: (path, file_digest(rust_path(path))), each(parse_rust, 8))
     if bc_classes:
         # The jar decides what exists and what calls what; the sources add files and lines.
         src_by_path = {c["path"]: c for c in src_classes}
@@ -1130,6 +1422,12 @@ def build(sources, jars, jobs):
     van = Vanilla(classes)
     aliases = registry_aliases(sources, van)
 
+    @functools.cache
+    def source_text(file):
+        """A vanilla source file's text, from the first folder that has it."""
+        source = next((Path(s) / file for s in sources if (Path(s) / file).is_file()), None)
+        return source and source.read_text(encoding="utf-8", errors="replace")
+
     # Vanilla methods: one entry per class and name (overloads merged), with resolved callees.
     methods = {}
     for c in classes:
@@ -1142,6 +1440,7 @@ def build(sources, jars, jobs):
                 "size": m.get("size") or sum((b or a) - a + 1 for a, b in m["lines"]),
                 "bytecode": bool(c.get("bytecode")), "anonymous": bool(c.get("anonymous")),
                 "touches": [snake_case(f) for f in m.get("touches", ())],
+                "promoted": m.get("promoted", []), "sets": m.get("sets", []),
             }
     defined = defaultdict(set)
     for k, m in methods.items():
@@ -1234,8 +1533,11 @@ def build(sources, jars, jobs):
                             continue
                     cp = van.resolve(cls_name)
                     if not cp:
-                        if member and sum(ch.isupper() for ch in cls_name) >= 1 and len(cls_name) > 3 and cls_name not in ("Self", "Some", "None", "Ok", "Err", "Vec", "Option", "Result", "String", "Box", "Arc", "Rc", "HashMap", "HashSet", "BTreeMap"):
-                            stale.append({"what": "class", "cite": f"{cls_name}.{member}", "file": f["file"], "line": line})
+                        # Only the pinned version can call a citation stale. An unknown class is no evidence
+                        # of a rename: Java's Math/Number/UUID, JOML's Matrix4f/Quaternion, authlib and
+                        # Horizon's own types (Ranges, Game, its snake_case helpers) are not vanilla
+                        # classes, so citing one says nothing about whether vanilla had it. When its class
+                        # is in the index but the method is not, the method is a real rename candidate.
                         continue
                     if not member:
                         if sum(ch.isupper() for ch in cls_name.split(".")[-1]) >= 2:
@@ -1245,10 +1547,8 @@ def build(sources, jars, jobs):
                     if not decl:
                         cls = van.classes[cp]
                         field = any(member in van.classes[p].get("declared_fields", ()) for p in van.lineage(cp))
-                        source = next((Path(s) / cls["file"] for s in sources if (Path(s) / cls["file"]).is_file()), None)
-                        if not field and source is not None and member[0].islower():
-                            field = bool(re.search(r"\b" + re.escape(member) + r"\b",
-                                                   source.read_text(encoding="utf-8", errors="replace")))
+                        if not field and member[0].islower() and (source := source_text(cls["file"])) is not None:
+                            field = bool(re.search(r"\b" + re.escape(member) + r"\b", source))
                         if not field:
                             stale.append({"what": "method", "cite": f"{short(cp)}.{member}", "file": f["file"], "line": line})
                         continue
@@ -1283,6 +1583,11 @@ def build(sources, jars, jobs):
     for f in rust:
         for cname, toks in f["consts"].items():
             global_consts[cname].append(toks)
+    file_float_consts = {f["file"]: f["float_consts"] for f in rust}
+    global_float_consts = defaultdict(list)
+    for f in rust:
+        for cname, v in f["float_consts"].items():
+            global_float_consts[cname].append(v)
     for fn in fns:
         extra = set()
         for cname in fn.get("const_refs", ()):
@@ -1291,6 +1596,11 @@ def build(sources, jars, jobs):
                 toks = global_consts[cname][0]
             if toks:
                 extra.update(toks)
+            fc = file_float_consts.get(fn["file"], {}).get(cname)
+            if fc is None and len(global_float_consts.get(cname, ())) == 1:
+                fc = global_float_consts[cname][0]
+            for typ, vals in (fc or {}).items():
+                fn[typ] = sorted(set(fn.get(typ, ())) | set(vals))
         if extra:
             fn["tokens"] = sorted(set(fn["tokens"]) | extra)
         fn.pop("const_refs", None)
@@ -1490,6 +1800,12 @@ def build(sources, jars, jobs):
             fn_at[(fn["file"], fn.get("owner") or "", fn["name"])].append(fn["id"])
             fn_at[(fn["file"], "*", fn["name"])].append(fn["id"])
     mapped, skipped, absent, map_homes, map_problems = {}, {}, {}, defaultdict(list), []
+    by_basename = defaultdict(list)
+    for cp in van.classes:
+        by_basename[cp.rsplit("/", 1)[-1]].append(cp)
+    keys_of_class = defaultdict(list)
+    for k, m in methods.items():
+        keys_of_class[m["class"]].append(k)
 
     def map_keys(name):
         """The vanilla keys a map row names: Class.method, Outer.Inner.method, a class, or a full path#method."""
@@ -1501,7 +1817,9 @@ def build(sources, jars, jobs):
         else:
             cls_q, meth = name, None
         q = cls_q.replace(".", "$")
-        cands = [p for p in van.classes if p.endswith("/" + q) or p.rsplit("/", 1)[-1] == q]
+        cands = by_basename.get(q.rsplit("/", 1)[-1], ())
+        if "/" in q:
+            cands = [p for p in cands if p.endswith("/" + q)]
         if len(cands) != 1:
             return [], ("no class " if not cands else "ambiguous class ") + cls_q
         cp = cands[0]
@@ -1541,7 +1859,7 @@ def build(sources, jars, jobs):
         verdict = row["verdict"]
         if verdict == "home":
             files_ = [f.strip() for f in row["where"].split(",") if f.strip()]
-            bad = [f for f in files_ if not (ROOT / f).is_file()]
+            bad = [f for f in files_ if not rust_path(f).is_file()]
             if bad:
                 map_problems.append({**row, "problem": "no file " + ", ".join(bad)})
             map_homes[cp] += [f for f in files_ if f not in bad]
@@ -1549,8 +1867,8 @@ def build(sources, jars, jobs):
         if verdict != "missing" and not (verdict.startswith("skip:") and verdict[5:] in SKIP_REASONS):
             map_problems.append({**row, "problem": f"a class row takes skip:<reason>, missing or home, not {verdict}"})
             continue
-        for k, m in methods.items():
-            if m["class"] == cp and k not in ported and k not in mapped and k not in absent and k not in skipped:
+        for k in keys_of_class.get(cp, ()):
+            if k not in ported and k not in mapped and k not in absent and k not in skipped:
                 (absent if verdict == "missing" else skipped)[k] = (
                     {"note": row["note"], "src": row["src"]} if verdict == "missing"
                     else {"reason": verdict[5:], "note": row["note"], "src": row["src"]})
@@ -1687,6 +2005,7 @@ def build(sources, jars, jobs):
 
     harness = harness_coverage(van, methods, fns, edges, known)
 
+    @functools.cache
     def reach(fid, depth=5):
         """Names of the fns `fid` reaches within `depth` calls, and of the calls left unresolved."""
         seen, frontier = {fid}, {fid}
@@ -1828,6 +2147,29 @@ def build(sources, jars, jobs):
             main = max(fids, key=lambda f: fns[f]["end"] - fns[f]["line"])
             gaps.append({"kind": "drift", "vanilla": k, "fn": main, "ids": missing_ids, "numbers": missing_nums})
 
+    # Float: a port that spells a float literal vanilla widens to double as the double (0.3 for 0.3F).
+    ports = defaultdict(list)
+    for k, fids in ported.items():
+        ports[k] += [f for f in fids if not fns[f].get("test")]
+    for k, v in mapped.items():
+        if v["verdict"] in ("port", "inline") and v["fn"] not in ports[k]:
+            ports[k].append(v["fn"])
+    for k in set(ports) | set(mentioned):
+        m = methods.get(k)
+        if not m or not m["promoted"]:
+            continue
+        # A fn that names the method in a comment inside it (`// ItemEntity.setUnderwaterMovement`) often holds
+        # that part inline; its literals are the method's too.
+        fids = ports.get(k) or [f for f in mentioned.get(k, ()) if not fns[f].get("test")]
+        if fids:
+            # Look one call deep: the port often hands the motion to a helper.
+            near = set(fids) | {c for f in fids for c in edges.get(f, ()) if not fns[c].get("test")}
+            as32 = {v for f in near for v in fns[f].get("f32", ())}
+            wrong = [v for v in m["promoted"] if v not in as32 and any(v in fns[f].get("f64", ()) for f in near)]
+            if wrong:
+                where = next(f for f in sorted(near, key=lambda f: f not in fids) if set(wrong) & set(fns[f].get("f64", ())))
+                gaps.append({"kind": "float", "vanilla": k, "fn": where, "values": wrong})
+
     for s in stale:
         gaps.append({"kind": "stale", **s})
     for row in map_problems:
@@ -1887,6 +2229,8 @@ def build(sources, jars, jobs):
         fn.pop("locals", None)
         fn.pop("params", None)
         fn.pop("words", None)
+        fn.pop("f32", None)
+        fn.pop("f64", None)
         fn["callees"] = sorted(edges.get(fn["id"], ()))
     OUT.mkdir(parents=True, exist_ok=True)
     LEDGER.write_text(json.dumps(ledger))
@@ -1947,20 +2291,48 @@ def port_of(led, k):
     return [i["fn"] for i in led["inferred"].get(k, [])[:1]]
 
 
+def class_name_forms(query):
+    """Spellings a class query can take: internal (net/minecraft/.../Outer$Inner), dotted FQN
+    (net.minecraft...Outer.Inner) and simple (Outer). Dots can be package or inner-class separators,
+    so build the mixed spelling too: once a capitalised class segment appears, later dots are '$'."""
+    parts = query.replace("/", ".").split(".")
+    nested, in_class = parts[0], False
+    for part in parts[1:]:
+        nested += ("$" if in_class else "/") + part
+        if part[:1].isupper():
+            in_class = True
+    return {query, query.replace(".", "$"), query.replace(".", "/"), nested}
+
+
 def match_classes(led, query):
-    q = query.replace(".", "$")
-    return [p for p in led["classes"] if p.endswith("/" + q) or p == q or p.rsplit("/", 1)[-1] == q]
+    forms = class_name_forms(query)
+    return [p for p in led["classes"]
+            if any(p.endswith("/" + q) or p == q or p.rsplit("/", 1)[-1] == q for q in forms)]
+
+
+def class_and_supertypes(led, cp):
+    """A class and the classes/interfaces it extends, nearest first, without repeats (cycle-safe)."""
+    seen, queue = {cp}, [cp]
+    while queue:
+        p = queue.pop(0)
+        yield p
+        for sup in led["classes"].get(p, {}).get("extends", []):
+            if sup not in seen:
+                seen.add(sup)
+                queue.append(sup)
 
 
 def cmd_where(led, query, as_json):
     out = []
     if "." in query and query.split(".")[-1][:1].islower():
         cls_q, meth = query.rsplit(".", 1)
+        seen = set()
         for cp in match_classes(led, cls_q):
             # The method on the class or a supertype.
-            for p in [cp] + [x for x in led["classes"] if False]:
+            for p in class_and_supertypes(led, cp):
                 k = key(p, meth)
-                if k in led["methods"]:
+                if k in led["methods"] and k not in seen:
+                    seen.add(k)
                     out.append(method_view(led, k))
     else:
         for cp in match_classes(led, query):
@@ -2040,9 +2412,11 @@ def cmd_class(led, query, as_json):
 
 
 def package_of(path, depth):
-    parts = path.split("/")
-    base = 2 if parts[:2] == ["net", "minecraft"] else 1
-    return "/".join(parts[base:base + depth])
+    """The class's package below net/minecraft (or com), cut to `depth` parts: never the class name itself. A class
+    right in net/minecraft keeps that package's full name."""
+    package = path.split("/")[:-1]
+    base = 2 if package[:2] == ["net", "minecraft"] else 1
+    return "/".join(package[base:base + depth] or package)
 
 
 def coverage_rows(led, package=None, depth=2):
@@ -2112,6 +2486,10 @@ def gap_text(led, g):
         if g["numbers"]:
             parts.append("lacks the constants " + ", ".join(t[2:] for t in g["numbers"][:8]))
         return f"drift: the port of {name(g['vanilla'])} ({fn_ref(led, g['fn'])}) " + " and ".join(parts)
+    if g["kind"] == "float":
+        vals = ", ".join(g["values"][:6])
+        return (f"float: {name(g['vanilla'])} widens the float literals {vals} to double; {fn_ref(led, g['fn'])} "
+                f"spells them as doubles (f64::from({g['values'][0]}_f32) is vanilla's value)")
     if g["kind"] == "class":
         return (f"class: nothing ports {short(g['vanilla_class'])} ({g['methods']} methods), though "
                 f"{round(100 * g['package_ported'])}% of {g['vanilla_class'].rsplit('/', 1)[0]} is ported")
@@ -2122,7 +2500,7 @@ def gap_text(led, g):
     return json.dumps(g)
 
 
-GAP_ORDER = {"map": -1, "seam": 0, "client": 1, "drift": 2, "class": 3, "callee": 4, "stale": 5}
+GAP_ORDER = {"map": -1, "seam": 0, "client": 1, "float": 2, "drift": 3, "class": 4, "callee": 5, "stale": 6}
 
 
 def gap_rank(g):
@@ -2347,6 +2725,157 @@ def cmd_issue(led, ref, as_json):
     emit(out, as_json, "The report names no vanilla class the ledger knows; try the class or item name.")
 
 
+# What a parity trace's fields are in vanilla: the fields that hold them and the setters that write them
+# (tools/test_mob_ai_parity.py prints p, v, r, ...). `blame` takes these or any field or setter name.
+TRACE_FIELDS = {
+    "p": (["position"], ["Entity.setPosRaw"]),
+    "v": (["deltaMovement"], ["Entity.setDeltaMovement", "Entity.addDeltaMovement"]),
+    "r": (["yRot", "xRot", "yHeadRot", "yBodyRot"], ["Entity.setYRot", "Entity.setXRot", "LivingEntity.setYHeadRot",
+                                                     "LivingEntity.setYBodyRot"]),
+    "g": (["onGround", "horizontalCollision"], ["Entity.setOnGround", "Entity.setOnGroundWithMovement"]),
+    "hp": ([], ["LivingEntity.setHealth"]),
+    "target": (["target"], ["Mob.setTarget"]),
+    "in": (["xxa", "yya", "zza", "speed", "jumping"], ["LivingEntity.setSpeed", "LivingEntity.setJumping",
+                                                      "Mob.setXxa", "Mob.setYya", "Mob.setZza"]),
+    "move": (["MoveControl.operation", "MoveControl.wantedX", "MoveControl.wantedY", "MoveControl.wantedZ",
+              "MoveControl.speedModifier", "MoveControl.strafeForwards", "MoveControl.strafeRight"],
+             ["MoveControl.setWantedPosition", "MoveControl.strafe"]),
+    "look": (["LookControl.lookAtCooldown", "LookControl.wantedX", "LookControl.wantedY", "LookControl.wantedZ"],
+             ["LookControl.setLookAt"]),
+}
+
+
+def blame(led, entity, keys, limit=8, ran=None, before=None):
+    """The vanilla methods a tick of `entity` runs that write the trace fields `keys` (directly or through their
+    setters), the entity's own class first, each with its Rust port and the ledger's gaps on it: where a value
+    that differs from vanilla's at some tick is computed. `ran` ({"Class.method": frames from the setter}, from a
+    recording of the vanilla run's setter calls that tick) puts what vanilla actually ran first, and of that what
+    it didn't run the tick before (`before`, the same for the last tick that matched) first of all: a value that
+    starts to differ at a tick most often comes from a step that tick added."""
+    methods, classes = led["methods"], led["classes"]
+    cps = [led.get("aliases", {}).get(entity.removeprefix("minecraft:"))] + match_classes(led, entity)
+    cp = next((c for c in cps if c), None)
+    if not cp:
+        return None
+    lineage, c = [], cp
+    while c in classes and c not in lineage:
+        lineage.append(c)
+        c = next((x for x in classes[c]["extends"] if x in classes and classes[x]["kind"] == "class"), None)
+    declared = defaultdict(set)
+    for k, m in methods.items():
+        declared[m["class"]].add(m["name"])
+
+    def dispatch(k, caller=None):
+        """A call of X.n on this entity runs the override nearest to its class (but `super.n()` from n runs X.n)."""
+        m = methods[k]
+        up = methods[caller]["class"] if caller else None
+        if up in lineage and methods[caller]["name"] == m["name"] and m["class"] in lineage[lineage.index(up) + 1:]:
+            return k
+        if m["class"] in lineage:
+            for c in lineage[:lineage.index(m["class"])]:
+                if m["name"] in declared[c]:
+                    return key(c, m["name"])
+        return k
+
+    roots = [dispatch(key(lineage[-1], "tick"))] if key(lineage[-1], "tick") in methods else []
+    # The entity's own code (below Mob and LivingEntity) and the goals it registers come first.
+    shared = next((i for i, c in enumerate(lineage) if c.rsplit("/", 1)[-1] in ("Mob", "LivingEntity", "Entity")),
+                  len(lineage))
+    own = set(lineage[:shared])
+    # Goals run by registration, which no call graph shows: the goals the entity's registerGoals builds.
+    for c in lineage:
+        for callee in methods.get(key(c, "registerGoals"), {}).get("callees", ()):
+            if callee.endswith("#<init>"):
+                gc = methods[callee]["class"]
+                own.add(gc)
+                roots += [k for k in (key(gc, n) for n in ("canUse", "canContinueToUse", "start", "stop", "tick"))
+                          if k in methods]
+    depth = {}
+    frontier = [dispatch(r) for r in roots if r in methods]
+    for d in range(12):
+        nxt = []
+        for k in frontier:
+            if k in depth:
+                continue
+            depth[k] = d
+            nxt += [dispatch(c, k) for c in methods[k]["callees"] if c in methods]
+        frontier = nxt
+    fields, setters = set(), set()
+    for k in keys:
+        f, st = TRACE_FIELDS.get(k, ([k], []))
+        fields |= set(f)
+        for name in st or ([k] if k[:1].islower() else []):
+            cls, _, meth = name.rpartition(".")
+            setters |= {key(c, meth) for c in (match_classes(led, cls) if cls else []) if key(c, meth) in methods}
+    gaps = defaultdict(list)
+    for g in led["gaps"]:
+        if g.get("vanilla"):
+            gaps[g["vanilla"]].append(g)
+
+    def writes(k):
+        for owner_field in methods[k].get("sets", ()):
+            owner, _, field = owner_field.partition(".")
+            if field in fields or owner.split("$")[-1] + "." + field in fields:
+                return True
+        return any(c in setters for c in methods[k]["callees"])
+
+    def entity_class(c):
+        seen = set()
+        while c in classes and c not in seen:
+            seen.add(c)
+            if c.endswith("/Entity"):
+                return True
+            c = next((x for x in classes[c]["extends"] if x in classes and classes[x]["kind"] == "class"), None)
+        return False
+
+    # A method of another entity class writes that entity's fields, not this one's; a constructor, the setter
+    # itself and loading saved data (a conversion copies it) aren't what a tick computes.
+    found = [k for k in depth if k not in setters and methods[k]["name"] not in
+             ("<init>", "<clinit>", "load", "readAdditionalSaveData", "restoreFrom", "snapTo", "copyPosition")
+             and (methods[k]["class"] in lineage or not entity_class(methods[k]["class"])) and writes(k)]
+    ran = ran or {}
+
+    def ran_at(k):
+        return ran.get(short(methods[k]["class"], methods[k]["name"]))
+
+    # What vanilla ran that wrote the field counts even where the call graph doesn't reach it (a goal another
+    # goal starts, a lambda).
+    found += [k for k, m in methods.items() if k not in depth and ran_at(k) is not None and k not in setters
+              and m["name"] not in ("<init>", "<clinit>") and writes(k)]
+    before = before or {}
+
+    def new_now(k):
+        return ran_at(k) is not None and short(methods[k]["class"], methods[k]["name"]) not in before
+
+    # What ran this tick and not the tick before, then what ran, nearest the setter first; then the entity's
+    # own code, by call depth.
+    found.sort(key=lambda k: (not new_now(k), ran_at(k) is None, ran_at(k) or 0, methods[k]["class"] not in own,
+                              depth.get(k, 99), k))
+    out = []
+    for k in found[:limit]:
+        out.append({"vanilla": short(methods[k]["class"], methods[k]["name"]), "depth": depth.get(k),
+                    "ran": ran_at(k) is not None, "new": new_now(k),
+                    "status": status_of(led, k), "rust": [fn_ref(led, f) for f in port_of(led, k)[:2]],
+                    "gaps": [gap_text(led, g) for g in sorted(gaps.get(k, ()), key=gap_rank)[:2]]})
+    return {"entity": short(cp), "fields": sorted(keys), "candidates": len(found), "computed_by": out}
+
+
+def cmd_blame(led, entity, keys, limit, as_json):
+    r = blame(led, entity, keys, limit)
+    if r is None:
+        sys.exit(f"No vanilla class or registry name {entity}.")
+    if as_json:
+        print(json.dumps(r, indent=1))
+        return
+    print(f"{r['entity']} {','.join(r['fields'])}: {r['candidates']} vanilla methods of its tick write it; "
+          "its own class first, then by call depth")
+    for c in r["computed_by"]:
+        where = f"depth {c['depth']}" if c["depth"] is not None else "outside the call graph"
+        print(f"- {c['vanilla']} ({where}, {c['status']}): {'; '.join(c['rust']) or 'no Rust port found'}")
+        for g in c["gaps"]:
+            print(f"    gap: {g}")
+
+
 def gap_identity(led, g):
     """A gap as the same gap in another build of the ledger: by what it is about, not by line numbers."""
     f = led["fns"][g["fn"]] if "fn" in g else {}
@@ -2368,6 +2897,8 @@ def diff_ledgers(old, new):
             found.append(f"{short(new['methods'][k]['class'], new['methods'][k]['name'])}: {before} -> {st}")
         elif rank[st] > rank[before] and st in ("missing", "inferred") and before not in ("trivial",):
             lost.append(f"{short(new['methods'][k]['class'], new['methods'][k]['name'])}: {before} -> {st}")
+    for k in set(ost) - set(nst):
+        lost.append(f"{short(old['methods'][k]['class'], old['methods'][k]['name'])}: {ost[k]} -> missing")
     return {
         "gaps closed": [gap_text(old, og[k]) for k in sorted(set(og) - set(ng), key=lambda k: gap_rank(og[k]))],
         "gaps opened": [gap_text(new, ng[k]) for k in sorted(set(ng) - set(og), key=lambda k: gap_rank(ng[k]))],
@@ -2386,16 +2917,30 @@ def changed_ranges(base):
     mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if mb.returncode:
         sys.exit(f"No merge base with {base}: {mb.stderr.strip()}")
-    diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
-                          cwd=ROOT, capture_output=True, text=True).stdout
+    diff = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
+        cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+    ).stdout
     ranges, path = defaultdict(list), None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            path = line[6:].removesuffix("\t") if line.startswith("+++ b/") else None
         elif line.startswith("@@") and path and path.endswith(".rs"):
             m = re.search(r"\+(\d+)(?:,(\d+))?", line)
             start, n = int(m.group(1)), int(m.group(2) or 1)
             ranges[path].append((start, start + max(n, 1) - 1))
+    # A brand-new, untracked source file is uncommitted work too: cover the whole file so cmd_check
+    # sees every fn in it. Keep the same crates/launcher scope as the diff above.
+    new = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "*.rs"],
+                         cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    for path in new.split("\0"):
+        if not path.endswith(".rs") or not (path.startswith("crates/") or path.startswith("launcher/")):
+            continue
+        try:
+            count = len(rust_path(path).read_text(encoding="utf-8").splitlines())
+        except OSError:
+            continue
+        ranges[path].append((1, max(count, 1)))
     return mb.stdout.strip(), ranges
 
 
@@ -2405,7 +2950,8 @@ def build_at(rev, led):
     tree = tmp / "tree"
     subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(tree), rev], cwd=ROOT, check=True)
     try:
-        env = dict(os.environ, PORT_LEDGER_ROOT=str(tree), PORT_LEDGER_OUT=str(tree / ".local" / "port-ledger"))
+        env = dict(os.environ, PORT_LEDGER_ROOT=str(tree), PORT_LEDGER_OUT=str(tree / ".local" / "port-ledger"),
+                   PORT_LEDGER_PARSED=str(parsed_dir().resolve()))
         cmd = [sys.executable, str(Path(__file__).resolve()), "build"]
         for src in led["sources"]:
             cmd += ["--sources", src]
@@ -2420,7 +2966,7 @@ def build_at(rev, led):
 def cmd_check(led, base, compare, as_json):
     mb, ranges = changed_ranges(base)
     changed = {p for p in ranges}
-    newest = max(((ROOT / p).stat().st_mtime for p in changed if (ROOT / p).exists()), default=0)
+    newest = max((p.stat().st_mtime for p in map(rust_path, changed) if p.exists()), default=0)
     if newest > LEDGER.stat().st_mtime:
         print("The ledger is older than your changes; rebuilding...", file=sys.stderr)
         led = build(led["sources"], led.get("jars", []), os.cpu_count())
@@ -2574,6 +3120,607 @@ cov(); search();
 """
 
 
+MAP_FN = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern)\s+)*fn\s+([A-Za-z_]\w*)")
+MAP_ATTR = re.compile(r"#\s*(!?)\s*\[")
+CFG_TOKEN = re.compile(r'[A-Za-z_]\w*|"(?:[^"\\]|\\.)*"|[(),=]')
+
+
+# Node visits allowed for one cfg satisfiability check. Real predicates are tiny;
+# the bound only stops pathological ones stalling map-check. Giving up keeps the
+# item, so an exhausted budget can never disable production code.
+_CFG_WORK_LIMIT = 300_000
+
+
+class _CfgBudgetExceeded(Exception):
+    pass
+
+
+def _parse_cfg_predicate(text):
+    """Parse a cfg predicate to ("atom", name) / ("all"|"any"|"not", [args]), or None.
+
+    Iterative, so neither deep nesting nor many flat atoms recurse; nesting past a
+    generous depth is rejected (and so keeps the item) rather than trusted."""
+    tokens, pos = [], 0
+    for m in CFG_TOKEN.finditer(text):
+        if text[pos:m.start()].strip():
+            return None
+        tokens.append(m.group())
+        pos = m.end()
+    if text[pos:].strip() or not tokens:
+        return None
+    root, stack, expect_operand, i = None, [], True, 0  # stack frames: [kind, args, state]
+
+    def complete(node):
+        nonlocal root, expect_operand
+        if stack:
+            stack[-1][1].append(node)
+            stack[-1][2] = "arg"
+        else:
+            root = node
+        expect_operand = False
+
+    while i < len(tokens):
+        tok = tokens[i]
+        if expect_operand:
+            if tok == ")":  # empty all()/any(), or a trailing comma: all(x,)
+                if not stack or (stack[-1][0] == "not" and len(stack[-1][1]) != 1):
+                    return None
+                kind, args, _ = stack.pop()
+                i += 1
+                complete((kind, args))
+            elif re.fullmatch(r"[A-Za-z_]\w*", tok):
+                i += 1
+                if i < len(tokens) and tokens[i] == "=":
+                    if i + 1 >= len(tokens) or not tokens[i + 1].startswith('"'):
+                        return None
+                    complete(("atom", f"{tok}={tokens[i + 1]}"))
+                    i += 2
+                elif i < len(tokens) and tokens[i] == "(":
+                    if tok not in ("all", "any", "not") or len(stack) >= 200:
+                        return None
+                    stack.append([tok, [], "open"])
+                    i += 1
+                else:
+                    complete(("atom", tok))
+            else:
+                return None
+        elif tok == ",":
+            i += 1
+            if not stack:  # a trailing comma is valid: #[cfg(test,)], #[cfg(any(),)]
+                return root if i == len(tokens) else None
+            stack[-1][2] = "comma"
+            expect_operand = True
+        elif tok == ")":
+            if not stack or (stack[-1][0] == "not" and len(stack[-1][1]) != 1):
+                return None
+            kind, args, _ = stack.pop()
+            i += 1
+            complete((kind, args))
+        else:
+            return None
+    return root if root is not None and not stack and not expect_operand else None
+
+
+def _negate_cfg(node, cap=64):
+    """Negation of a simplified cfg node, or None if it is too large to be worth it."""
+    if node[0] == "const":
+        return ("const", not node[1])
+    if node[0] == "lit":
+        return ("lit", node[1], not node[2])
+    # Iterative post-order; depth is already bounded by the parser.
+    stack, results, seen = [(node, False)], [], 0
+    while stack:
+        current, expanded = stack.pop()
+        seen += 1
+        if seen > cap:
+            return None
+        if current[0] == "lit":
+            results.append(("lit", current[1], not current[2]))
+        elif current[0] == "const":
+            results.append(("const", not current[1]))
+        elif not expanded:
+            stack.append((current, True))
+            stack.extend((child, False) for child in reversed(current[1]))
+        else:
+            n = len(current[1])
+            children = tuple(results[-n:])
+            del results[-n:]
+            results.append(("any" if current[0] == "all" else "all", children))
+    return results[0]
+
+
+def _combine_cfg(kind, children):
+    """Simplified all/any of simplified children: flattened, deduplicated, with
+    constants folded and complementary pairs (x with not(x), at any size the
+    negation cap allows) resolved, so tautologies and contradictions collapse
+    before any search."""
+    identity = kind == "all"  # True for all, False for any
+    seen, kept = set(), []
+    for child in children:
+        for node in child[1] if child[0] == kind else (child,):
+            if node[0] == "const":
+                if node[1] != identity:
+                    return ("const", not identity)
+            elif node not in seen:
+                seen.add(node)
+                kept.append(node)
+    for node in kept:
+        negated = _negate_cfg(node)
+        if negated is not None and negated in seen:
+            return ("const", not identity)  # all(x, not(x)) is False; any(x, not(x)) is True
+    if not kept:
+        return ("const", identity)
+    return kept[0] if len(kept) == 1 else (kind, tuple(kept))
+
+
+def _simplify_cfg(root):
+    """Negation-normal simplified form: ("const", bool) / ("lit", name, sign) /
+    ("all"|"any", children). `test`/`false` are false and `true` is true in a
+    non-test build; every other atom is an unknown literal."""
+    known = {"test": False, "false": False, "true": True}
+    stack, results = [(root, True, False)], []
+    while stack:
+        node, polarity, expanded = stack.pop()
+        if node[0] == "atom":
+            if node[1] in known:
+                results.append(("const", known[node[1]] if polarity else not known[node[1]]))
+            else:
+                results.append(("lit", node[1], polarity))
+        elif node[0] == "not":
+            stack.append((node[1][0], not polarity, False))
+        elif not expanded:
+            stack.append((node, polarity, True))
+            stack.extend((arg, polarity, False) for arg in reversed(node[1]))
+        else:
+            n = len(node[1])
+            children = results[-n:] if n else []
+            if n:
+                del results[-n:]
+            kind = node[0] if polarity else ("any" if node[0] == "all" else "all")
+            results.append(_combine_cfg(kind, children))
+    return results[0]
+
+
+def _cfg_satisfiable(root, budget):
+    """True/False for a simplified predicate, or None when the shared work budget
+    (a one-element list counting node visits) runs out. Iterative DPLL: forced
+    literals from a root conjunction propagate, branching uses an explicit stack,
+    so neither many atoms nor deep nesting recurses."""
+    if root[0] == "const":
+        return root[1]
+    variables, seen, stack = [], set(), [root]
+    while stack:
+        node = stack.pop()
+        if node[0] == "lit":
+            if node[1] not in seen:
+                seen.add(node[1])
+                variables.append(node[1])
+        elif node[0] in ("all", "any"):
+            stack.extend(reversed(node[1]))
+    assignment, trail, frames = {}, [], []  # frames: [var, flipped, trail length]
+
+    def spend(amount=1):
+        budget[0] += amount
+        if budget[0] > _CFG_WORK_LIMIT:
+            raise _CfgBudgetExceeded
+
+    def evaluate():
+        stack, results = [(root, False)], []
+        while stack:
+            node, expanded = stack.pop()
+            spend()
+            if node[0] == "const":
+                results.append(node[1])
+            elif node[0] == "lit":
+                value = assignment.get(node[1])
+                results.append(None if value is None else value == node[2])
+            elif not expanded:
+                stack.append((node, True))
+                stack.extend((child, False) for child in reversed(node[1]))
+            else:
+                n = len(node[1])
+                values = results[-n:]
+                del results[-n:]
+                if node[0] == "all":
+                    results.append(False if False in values else True if all(v is True for v in values) else None)
+                else:
+                    results.append(True if True in values else False if all(v is False for v in values) else None)
+        return results[0]
+
+    def propagate():
+        """Assign literals forced by a root conjunction; False on conflict."""
+        if root[0] != "all":
+            return True
+        changed = True
+        while changed:
+            changed = False
+            for child in root[1]:
+                spend(1 + (len(child[1]) if child[0] == "any" else 0))
+                forced = None
+                if child[0] == "lit":
+                    forced = (child[1], child[2])
+                elif child[0] == "any" and all(c[0] == "lit" for c in child[1]):
+                    unassigned = [c for c in child[1] if c[1] not in assignment]
+                    if len(unassigned) == 1 and all(assignment[c[1]] != c[2] for c in child[1] if c[1] in assignment):
+                        forced = (unassigned[0][1], unassigned[0][2])
+                    elif not unassigned and all(assignment[c[1]] != c[2] for c in child[1]):
+                        return False
+                if forced:
+                    var, value = forced
+                    if var in assignment:
+                        if assignment[var] != value:
+                            return False
+                    else:
+                        assignment[var] = value
+                        trail.append(var)
+                        changed = True
+        return True
+
+    def choose_var():
+        # Branch inside a still-unsatisfied clause of the root conjunction first,
+        # so unrelated atoms are never enumerated.
+        if root[0] == "all":
+            for child in root[1]:
+                spend()
+                if child[0] == "any" and all(c[0] == "lit" for c in child[1]) \
+                        and not any(assignment.get(c[1]) == c[2] for c in child[1]):
+                    var = next((c[1] for c in child[1] if c[1] not in assignment), None)
+                    if var is not None:
+                        return var
+        return next((v for v in variables if v not in assignment), None)
+
+    try:
+        while True:
+            result = evaluate() if propagate() else False
+            if result is True:
+                return True
+            if result is False:
+                while True:
+                    if not frames:
+                        return False
+                    var, flipped, mark = frames[-1]
+                    while len(trail) > mark:
+                        del assignment[trail.pop()]
+                    if flipped:
+                        frames.pop()
+                        continue
+                    frames[-1][1] = True
+                    assignment[var] = False
+                    trail.append(var)
+                    break
+                continue
+            var = choose_var()
+            if var is None:
+                return True  # everything assigned and not false
+            frames.append([var, False, len(trail)])
+            assignment[var] = True
+            trail.append(var)
+    except _CfgBudgetExceeded:
+        return None
+
+
+def _cfg_never_in_production(*texts):
+    """True if cfg predicates, conjoined, cannot hold in a non-test build.
+
+    Stacked #[cfg(...)] attributes and enclosing-module predicates all must hold
+    at once, so they are evaluated as one conjunction: #[cfg(unix)] with
+    #[cfg(not(unix))] disables even though each holds alone. A single predicate
+    that cannot hold (all(test, unix), any(false, all(test, unix))) disables too,
+    while any(test, unix), not(test) and not(any(test, unix)) keep the item.
+    Unparseable predicates and searches that exhaust the work budget keep it:
+    giving up must never disable production code."""
+    budget, roots = [0], []
+    for text in texts:
+        root = _parse_cfg_predicate(text)
+        roots.append(root)
+        if root is not None and _cfg_satisfiable(_simplify_cfg(root), budget) is False:
+            return True
+    if len(roots) > 1 and all(root is not None for root in roots):
+        return _cfg_satisfiable(_simplify_cfg(("all", roots)), budget) is False
+    return False
+
+
+def _map_disabled(text, inherited=()):
+    """(disabled, inner_disabled, outer_cfg, inner_cfg) for a header segment.
+
+    An item is disabled by #[test] or by cfg predicates that cannot all hold in a
+    non-test build: its stacked #[cfg(...)] attributes conjoin with each other,
+    with any inner #![cfg(...)] in the segment, and with `inherited`, the
+    predicates already in force from enclosing scopes. Inner predicates that
+    cannot hold with `inherited` disable the enclosing module instead.
+    cfg_attr never disables the item itself, so it is ignored.
+    """
+    def closing(s, start, opener, closer):
+        """Index just past the closer matching the opener before `start`, or None."""
+        depth, i, in_string = 1, start, False
+        while i < len(s) and depth:
+            c = s[i]
+            if in_string:
+                if c == "\\":
+                    i += 1
+                elif c == '"':
+                    in_string = False
+            elif c == '"':
+                in_string = True
+            elif c == opener:
+                depth += 1
+            elif c == closer:
+                depth -= 1
+            i += 1
+        return i if not depth else None
+
+    outer, inner = [], []
+    test = inner_test = False
+    pos = 0
+    while m := MAP_ATTR.search(text, pos):
+        if (i := closing(text, m.end(), "[", "]")) is None:
+            break
+        body = text[m.end():i - 1].strip()
+        pos = i
+        if body == "test":
+            if m.group(1):
+                inner_test = True
+            else:
+                test = True
+        elif cfg := re.match(r"cfg\s*\(", body):
+            j = closing(body, cfg.end(), "(", ")")
+            if j is not None and body[j:].strip() in ("", ","):
+                (inner if m.group(1) else outer).append(body[cfg.end():j - 1])
+    inner_disabled = inner_test or (bool(inner) and _cfg_never_in_production(*inherited, *inner))
+    disabled = test or inner_disabled or (
+        bool(outer or inner) and _cfg_never_in_production(*inherited, *inner, *outer))
+    return disabled, inner_disabled, outer, inner
+
+
+def _parse_rust_decls_at(root_and_path):
+    """Lightweight Rust fn-declaration scan for map-check --rust-only: returns (rel_path, set[(owner, name)]).
+
+    Uses the same brace/header scan as parse_rust without analyzing function bodies, and records both the
+    target type and trait name for `impl Trait for Type` blocks so either owner spelling matches.
+    """
+    root_str, rel_path = root_and_path
+    text = rust_path(rel_path, root_str).read_text(encoding="utf-8", errors="replace")
+    code, _, strings = blank_rust(text)
+    string_offsets = [offset for offset, _ in strings]
+    string_ids = {}
+
+    def segment(start, end):
+        # blank_rust blanks string literals; put back a placeholder per distinct
+        # value so cfg atoms like feature = "a" and feature = "b" stay distinct.
+        seg = code[start:end]
+        lo = bisect.bisect_left(string_offsets, start)
+        hi = bisect.bisect_left(string_offsets, end)
+        for offset, value in reversed(strings[lo:hi]):
+            ident = string_ids.setdefault(value, len(string_ids))
+            seg = seg[:offset - start] + f'"v{ident}"' + seg[offset - start:]
+        return seg
+
+    decls = set()
+    # Each scope is (allowed owners, cfg predicates in force there); inner #![cfg(...)]
+    # predicates accumulate into the enclosing scope as they are seen. None excludes
+    # the entire subtree (function bodies, macro token trees, disabled items and
+    # other expression blocks).
+    scopes = [(("",), ())]
+    seg_start = 0
+    paren = 0
+    for i, c in enumerate(code):
+        if c in "([":
+            paren += 1
+        elif c in ")]":
+            paren = max(0, paren - 1)
+        elif c == "{":
+            owners, cfg = None, ()
+            if scopes[-1] is not None and not paren:
+                raw_header = code[seg_start:i]
+                if "#" in raw_header:
+                    disabled, inner_disabled, outer, inner = _map_disabled(segment(seg_start, i), scopes[-1][1])
+                else:
+                    disabled, inner_disabled, outer, inner = False, False, [], []
+                header = re.sub(r"^(?:#!?\[[^\]]*\]\s*)+", "", " ".join(raw_header.split()))
+                if inner:  # #![cfg(...)] also constrains the items that follow in this scope
+                    scopes[-1] = (scopes[-1][0], scopes[-1][1] + tuple(inner))
+                if disabled:
+                    if inner_disabled:  # #![cfg(...)] applies to the enclosing module
+                        scopes[-1] = None
+                elif fn := MAP_FN.match(header):
+                    decls.update((owner, fn.group(1)) for owner in scopes[-1][0])
+                elif impl := RUST_IMPL.match(header):
+                    owners = (impl.group(1).split("::")[-1],)
+                    if pair := RUST_IMPL_FOR.match(header):
+                        owners += (pair.group(1).split("::")[-1],)
+                elif trait := RUST_TRAIT.match(header):
+                    owners = (trait.group(1),)
+                elif RUST_MOD.match(header):
+                    owners = ("",)
+                if owners is not None:
+                    cfg = scopes[-1][1] + tuple(outer)
+            scopes.append((owners, cfg) if owners is not None else None)
+            seg_start = i + 1
+        elif c == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+            seg_start = i + 1
+        elif c == ";" and paren == 0:
+            # A disabled module can begin with an import, before its first item with braces.
+            if scopes[-1] is not None and "#" in code[seg_start:i]:
+                _, inner_disabled, _, inner = _map_disabled(segment(seg_start, i), scopes[-1][1])
+                if inner_disabled:
+                    scopes[-1] = None
+                elif inner:
+                    scopes[-1] = (scopes[-1][0], scopes[-1][1] + tuple(inner))
+            seg_start = i + 1
+    return rel_path, decls
+
+
+def read_stale_baseline(path):
+    """Read known-stale verdict-map rows: `<rel_tsv_path>\\t<vanilla>\\t<where>`, ignoring blank/comment lines."""
+    entries = set()
+    if path is None or not Path(path).is_file():
+        return entries
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = [x.strip() for x in line.split("\t")]
+        if len(parts) >= 3:
+            entries.add((parts[0], parts[1], parts[2]))
+    return entries
+
+
+def check_port_map_rust(paths=None, baseline_path=None, jobs=None):
+    """Verify verdict-map rows point at existing Rust files that declare the named fn, without a built ledger.
+
+    Respects the impl/trait owner when `file::Owner::fn` gives one; `file::fn` matches any fn of that name
+    in `file`. Returns a dict with `rows`, `errors`, `warnings`, and `stale_baseline`.
+    """
+    checking_all = not paths
+    tsv_paths = [Path(p) for p in paths] if paths else (sorted(MAP_DIR.glob("*.tsv")) if MAP_DIR.is_dir() else [])
+    root_resolved = ROOT.resolve()
+
+    def rel_tsv(p):
+        resolved = p.resolve()
+        try:
+            return resolved.relative_to(root_resolved).as_posix()
+        except ValueError:
+            return p.as_posix()
+
+    tracked = set(rust_files())
+
+    @functools.cache
+    def valid_source(name):
+        if name not in tracked:
+            return False
+        path = rust_path(name)
+        return path.is_file() and path.resolve().is_relative_to(root_resolved)
+
+    parsed_rows = []
+    verdicts = {}
+    files_needed = set()
+    checked_files = set()
+    for path in tsv_paths:
+        src_file = rel_tsv(path)
+        checked_files.add(src_file)
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = [x.strip() for x in line.split("\t")] + ["", "", ""]
+            vanilla, verdict, where = parts[0], parts[1], parts[2]
+            # Numbered callee batches document individual call sites. One method can be
+            # inlined in one caller and skipped in another.
+            site = re.match(r"#\d+", parts[3]) if re.fullmatch(r"callee-batch-\d+\.tsv", path.name) else None
+            parsed_rows.append((src_file, n, vanilla, verdict, where, site[0] if site else None))
+            if verdict in ("port", "inline"):
+                file_, sep, rest = where.partition("::")
+                if sep and file_ and rest and valid_source(file_):
+                    files_needed.add(file_)
+
+    decls_by_file = {}
+    if files_needed:
+        work = [(str(ROOT), f) for f in sorted(files_needed)]
+        worker_count = jobs if jobs is not None else (os.cpu_count() or 1)
+        if len(work) >= 32 and worker_count > 1:
+            with ProcessPoolExecutor(max_workers=worker_count) as ex:
+                for rel_path, decls in ex.map(_parse_rust_decls_at, work):
+                    decls_by_file[rel_path] = decls
+        else:
+            for item in work:
+                rel_path, decls = _parse_rust_decls_at(item)
+                decls_by_file[rel_path] = decls
+
+    baseline = read_stale_baseline(baseline_path)
+    matched_baseline = set()
+    errors, warnings = [], []
+
+    def record(src_file, line_no, vanilla, where, problem):
+        key_tuple = (src_file, vanilla, where)
+        item = {"src": f"{src_file}:{line_no}", "file": src_file, "line": line_no,
+                "vanilla": vanilla, "where": where, "problem": problem}
+        if key_tuple in baseline:
+            matched_baseline.add(key_tuple)
+            warnings.append(item)
+        else:
+            errors.append(item)
+
+    if checking_all and not parsed_rows:
+        record(rel_tsv(MAP_DIR), 0, "", "", "no verdict-map rows found")
+
+    for src_file, n, vanilla, verdict, where, call_site in parsed_rows:
+        previous, source = verdicts.setdefault((vanilla, call_site), (verdict, f"{src_file}:{n}"))
+        if previous != verdict:
+            record(src_file, n, vanilla, where, f"{verdict} conflicts with {previous} at {source}")
+        valid_verdict = (
+            verdict in ("port", "inline", "missing", "home")
+            or (verdict.startswith("skip:") and verdict[5:] in SKIP_REASONS)
+        )
+        if not valid_verdict:
+            record(src_file, n, vanilla, where, f"unknown verdict {verdict!r}")
+            continue
+        if verdict == "home":
+            files_ = [f.strip() for f in where.split(",") if f.strip()]
+            if not files_:
+                record(src_file, n, vanilla, where, "empty home file list")
+                continue
+            bad = [f for f in files_ if not valid_source(f)]
+            if bad:
+                record(src_file, n, vanilla, where, "missing or untracked Rust file " + ", ".join(bad))
+            continue
+        if verdict not in ("port", "inline"):
+            continue
+        file_, sep, rest = where.partition("::")
+        if not sep or not file_ or not rest:
+            record(src_file, n, vanilla, where, f"malformed where {where!r}")
+            continue
+        owner, _, fname = rest.rpartition("::")
+        if not fname:
+            record(src_file, n, vanilla, where, f"malformed where {where!r}")
+            continue
+        if not valid_source(file_):
+            record(src_file, n, vanilla, where, f"missing or untracked Rust file {file_}")
+            continue
+        decls = decls_by_file.get(file_, set())
+        if owner:
+            if (owner, fname) not in decls:
+                actual_owners = sorted({ow for ow, fn in decls if fn == fname})
+                if actual_owners:
+                    found = ", ".join(ow or "<free>" for ow in actual_owners)
+                    record(src_file, n, vanilla, where, f"no fn {owner}::{fname} in {file_} (found under: {found})")
+                else:
+                    record(src_file, n, vanilla, where, f"no fn {fname} in {file_}")
+        else:
+            if not any(fn == fname for _, fn in decls):
+                record(src_file, n, vanilla, where, f"no fn {fname} in {file_}")
+
+    stale_baseline = []
+    for entry in sorted(baseline):
+        if (checking_all or entry[0] in checked_files) and entry not in matched_baseline:
+            stale_baseline.append({"file": entry[0], "vanilla": entry[1], "where": entry[2]})
+
+    return {
+        "rows": len(parsed_rows),
+        "errors": errors,
+        "warnings": warnings,
+        "stale_baseline": stale_baseline,
+    }
+
+
+def cmd_map_rust_check(paths, baseline=None, no_baseline=False, as_json=False, jobs=None):
+    baseline_path = None if no_baseline else (Path(baseline) if baseline else (MAP_STALE_BASELINE if MAP_STALE_BASELINE.is_file() else None))
+    result = check_port_map_rust(paths, baseline_path=baseline_path, jobs=jobs)
+    if as_json:
+        print(json.dumps(result, indent=1))
+    else:
+        for w in result["warnings"]:
+            print(f"warning: {w['src']} {w['vanilla']}: {w['problem']} (known stale)", file=sys.stderr)
+        for e in result["errors"]:
+            print(f"error: {e['src']} {e['vanilla']}: {e['problem']}", file=sys.stderr)
+        for s in result["stale_baseline"]:
+            print(f"error: stale baseline entry (now passes or removed): {s['file']}\t{s['vanilla']}\t{s['where']}",
+                  file=sys.stderr)
+        print(f"{result['rows']} rows checked: {len(result['errors'])} errors, "
+              f"{len(result['warnings'])} known-stale warnings, "
+              f"{len(result['stale_baseline'])} stale baseline entries.")
+    return 1 if (result["errors"] or result["stale_baseline"]) else 0
+
+
 def cmd_map_check(led, paths):
     """Check verdict-map files against the last build without rebuilding: every class, method and fn a row
     names must exist (several people can check their own files at once)."""
@@ -2603,8 +3750,7 @@ def cmd_map_check(led, paths):
                 continue
             head, _, last = name.rpartition(".")
             cls_q, meth = (head, last) if head and (last[:1].islower() or last.startswith("<")) else (name, None)
-            q = cls_q.replace(".", "$")
-            cands = [p for p in classes if p.endswith("/" + q) or p.rsplit("/", 1)[-1] == q]
+            cands = match_classes(led, cls_q)
             where_ok = True
             if verdict in ("port", "inline"):
                 file_, _, rest = where.partition("::")
@@ -2748,35 +3894,54 @@ def write_html(led, rows, tot):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    # The same flag on every query, so `--json` reads the same before or after the query's name. A query
+    # parses into its own namespace that argparse then copies over the top-level one, so its default would
+    # wipe a --json given before the query; SUPPRESS keeps it out of the namespace unless it is passed.
+    query_flags = argparse.ArgumentParser(add_help=False)
+    query_flags.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                             help="machine-readable output")
     sub = parser.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
     b.add_argument("--sources", action="append", help="a directory of decompiled vanilla Java (repeatable)")
     b.add_argument("--jar", action="append", help="a vanilla game jar (repeatable; default: the lab's or the launcher's)")
     b.add_argument("--no-jar", action="store_true", help="read the sources only")
     b.add_argument("--jobs", type=int, default=os.cpu_count())
-    sub.add_parser("where").add_argument("query")
-    sub.add_parser("what").add_argument("location")
-    sub.add_parser("class").add_argument("query")
-    c = sub.add_parser("coverage")
+    sub.add_parser("where", parents=[query_flags]).add_argument("query")
+    sub.add_parser("what", parents=[query_flags]).add_argument("location")
+    sub.add_parser("class", parents=[query_flags]).add_argument("query")
+    c = sub.add_parser("coverage", parents=[query_flags])
     c.add_argument("--package")
     c.add_argument("--depth", type=int, default=2)
-    g = sub.add_parser("gaps")
-    g.add_argument("--kind", choices=["seam", "client", "drift", "class", "callee", "stale", "map", "unported", "untested"])
+    g = sub.add_parser("gaps", parents=[query_flags])
+    g.add_argument("--kind", choices=["seam", "client", "float", "drift", "class", "callee", "stale", "map", "unported", "untested"])
     g.add_argument("--package")
     g.add_argument("--limit", type=int, default=50)
     sub.add_parser("report")
-    mc = sub.add_parser("map-check", help="check verdict-map files against the last build, without rebuilding")
-    mc.add_argument("paths", nargs="+")
-    t = sub.add_parser("todo", help="the next methods with no answer, for the verdict map (tools/port_map)")
+    mc = sub.add_parser("map-check", parents=[query_flags],
+                        help="check verdict-map files against the last build, or against Rust files alone (--rust-only)")
+    mc.add_argument("paths", nargs="*", help="verdict-map .tsv files (default: tools/port_map/*.tsv)")
+    mc.add_argument("--rust-only", action="store_true",
+                    help="verify each row's Rust file exists and declares the named fn, without a built ledger")
+    mc.add_argument("--baseline", help="known-stale baseline file (default: tools/port_map/known-stale.txt if present)")
+    mc.add_argument("--no-baseline", action="store_true", help="ignore the known-stale baseline and fail on every problem")
+    mc.add_argument("--jobs", type=int, default=os.cpu_count())
+    t = sub.add_parser("todo", parents=[query_flags], help="the next methods with no answer, for the verdict map (tools/port_map)")
     t.add_argument("--package", help="e.g. world/entity/animal")
     t.add_argument("--limit", type=int, default=150, help="about this many methods, whole classes at a time")
     t.add_argument("--after", help="start after this class path (the last batch's last class)")
-    d = sub.add_parser("diff", help="what changed against another ledger.json")
+    d = sub.add_parser("diff", parents=[query_flags], help="what changed against another ledger.json")
     d.add_argument("other")
-    ck = sub.add_parser("check", help="what a branch's changes touch: ports, their open gaps, citations to add")
+    ck = sub.add_parser("check", parents=[query_flags],
+                        help="what a branch's changes touch: ports, their open gaps, citations to add")
     ck.add_argument("--base", default="origin/main")
     ck.add_argument("--no-compare", action="store_true", help="skip building the base to list gaps opened and closed")
-    sub.add_parser("issue", help="the vanilla classes, Rust code and gaps a bug report points at").add_argument(
+    bl = sub.add_parser("blame", parents=[query_flags],
+                        help="which vanilla methods compute a traced field of an entity, and their ports")
+    bl.add_argument("entity", help="a class (Blaze) or registry name (blaze)")
+    bl.add_argument("fields", nargs="+", help="trace keys (p v r g hp target in move look) or field/setter names")
+    bl.add_argument("--limit", type=int, default=8)
+    sub.add_parser("issue", parents=[query_flags],
+                   help="the vanilla classes, Rust code and gaps a bug report points at").add_argument(
         "ref", help=f"an issue number on {ISSUE_REPO}, the report's text, or - to read it from stdin")
     args = parser.parse_args()
     if args.cmd == "build":
@@ -2793,6 +3958,9 @@ def main():
               + ", ".join(f"{k} {v}" for k, v in Counter(gg['kind'] for gg in led['gaps']).most_common())
               + f" -> {LEDGER}")
         return
+    if args.cmd == "map-check" and args.rust_only:
+        sys.exit(cmd_map_rust_check(args.paths, baseline=args.baseline, no_baseline=args.no_baseline,
+                                    as_json=args.json, jobs=args.jobs))
     led = load()
     if args.cmd == "where":
         cmd_where(led, args.query, args.json)
@@ -2806,12 +3974,14 @@ def main():
         cmd_gaps(led, args.kind, args.package, args.limit, args.json)
     elif args.cmd == "report":
         cmd_report(led)
+    elif args.cmd == "blame":
+        cmd_blame(led, args.entity, args.fields, args.limit, args.json)
     elif args.cmd == "issue":
         cmd_issue(led, args.ref, args.json)
     elif args.cmd == "diff":
         cmd_diff(led, args.other, args.json)
     elif args.cmd == "map-check":
-        cmd_map_check(led, args.paths)
+        cmd_map_check(led, args.paths or [str(p) for p in sorted(MAP_DIR.glob("*.tsv"))])
     elif args.cmd == "todo":
         cmd_todo(led, args.package, args.limit, args.after, args.json)
     elif args.cmd == "check":

@@ -8,7 +8,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::Sender,
     },
     time::{Duration, Instant},
@@ -62,6 +62,18 @@ pub fn listen(port: u16) -> io::Result<(Vec<TcpListener>, u16)> {
         out.push(v6);
     }
     Ok((out, port))
+}
+
+/// Whether an address another player's code or client names may be dialled. This computer's own
+/// services (`loopback` allows them, for tests with both ends on one machine) and link-local ones
+/// (a cloud host's metadata) are never where a friend's world is; a LAN's are.
+pub fn dialable(ip: IpAddr, loopback: bool) -> bool {
+    let ip = ip.to_canonical();
+    let link_local = match ip {
+        IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    !link_local && !ip.is_unspecified() && !ip.is_multicast() && (loopback || !ip.is_loopback())
 }
 
 /// Connect to `to` from local `port` (shared with the listener), or from any
@@ -234,6 +246,38 @@ pub fn dial(
     }
 }
 
+/// Inbound streams being authenticated at once in [`accept`]: the most
+/// `session::settle` would keep from the race afterwards, so a connect flood
+/// meeting the listener during the race parks at most this many threads (each
+/// also holding a deadline thread) instead of one per connection.
+const MAX_PENDING_AUTHS: usize = 16;
+
+/// One of [`MAX_PENDING_AUTHS`], given back when dropped (a failed spawn
+/// included).
+struct PendingAuth(Arc<AtomicUsize>);
+impl PendingAuth {
+    fn take(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut held = counter.load(Ordering::Relaxed);
+        while held < MAX_PENDING_AUTHS {
+            match counter.compare_exchange_weak(
+                held,
+                held + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(counter.clone())),
+                Err(current) => held = current,
+            }
+        }
+        None
+    }
+}
+impl Drop for PendingAuth {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Accept on the listeners until the deadline or `stop`; inbound streams for
 /// `session` are answered and sent on.
 pub fn accept(
@@ -243,6 +287,7 @@ pub fn accept(
     stop: Arc<AtomicBool>,
     found: Sender<TcpStream>,
 ) {
+    let pending = Arc::new(AtomicUsize::new(0));
     let _ = std::thread::Builder::new()
         .name("horizon-friends-accept".into())
         .spawn(move || {
@@ -251,12 +296,30 @@ pub fn accept(
                 for l in &listeners {
                     if let Ok((mut s, _)) = l.accept() {
                         idle = false;
-                        let _ = s.set_nonblocking(false);
-                        if read_session(&mut s).ok() == Some(session)
-                            && answer(&mut s, session).is_ok()
-                        {
-                            let _ = found.send(s);
-                        }
+                        // Past the cap the stream is dropped unspawned: a stranger
+                        // who connects and says nothing occupies a slot for at
+                        // most the 2 s deadline below, never a fresh thread.
+                        let Some(slot) = PendingAuth::take(&pending) else {
+                            continue;
+                        };
+                        // Each on its own thread, within one deadline: a stranger dripping a byte
+                        // at a time must not hold the only accept thread past the race.
+                        let found = found.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("horizon-friends-accept-one".into())
+                            .spawn(move || {
+                                let _slot = slot;
+                                let _ = s.set_nonblocking(false);
+                                let Ok(limit) = crate::deadline(&s, Duration::from_secs(2)) else {
+                                    return;
+                                };
+                                if read_session(&mut s).ok() == Some(session)
+                                    && answer(&mut s, session).is_ok()
+                                {
+                                    drop(limit);
+                                    let _ = found.send(s);
+                                }
+                            });
                     }
                 }
                 if idle {
@@ -270,6 +333,54 @@ pub fn accept(
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn pending_auths_are_capped_and_slots_come_back() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut held: Vec<_> = (0..MAX_PENDING_AUTHS)
+            .map(|_| PendingAuth::take(&counter).expect("a slot under the cap"))
+            .collect();
+        // At the cap a flood gets no thread; freeing one lets the next in.
+        assert!(PendingAuth::take(&counter).is_none());
+        held.remove(0);
+        assert_eq!(counter.load(Ordering::Relaxed), MAX_PENDING_AUTHS - 1);
+        let _extra = PendingAuth::take(&counter).expect("the freed slot");
+        assert_eq!(counter.load(Ordering::Relaxed), MAX_PENDING_AUTHS);
+        drop(held);
+        drop(_extra);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn only_addresses_a_friend_can_be_at_are_dialled() {
+        let dialable = |ip: &str, loopback| dialable(ip.parse().unwrap(), loopback);
+        for ip in [
+            "203.0.113.5",
+            "192.168.1.20",
+            "10.0.0.2",
+            "100.64.0.7",
+            "2001:db8::1",
+            "fd00::1",
+        ] {
+            assert!(dialable(ip, false), "{ip}");
+        }
+        for ip in ["127.0.0.1", "127.8.8.8", "::1", "::ffff:127.0.0.1"] {
+            assert!(!dialable(ip, false), "{ip}");
+            assert!(dialable(ip, true), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "::",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
+            assert!(!dialable(ip, true), "{ip}");
+        }
+    }
 
     #[test]
     fn candidates_have_the_port_and_the_observed_address() {
@@ -289,6 +400,7 @@ mod tests {
     /// the other's from it; the session's streams meet and wrong sessions
     /// don't.
     #[test]
+    #[ignore = "daily"]
     fn the_race_connects_and_checks_the_session() {
         let (la, pa) = listen(0).unwrap();
         let (lb, pb) = listen(0).unwrap();

@@ -24,11 +24,32 @@ pub fn resident_bytes() -> Option<u64> {
     Some(counters()?.WorkingSetSize as u64)
 }
 
+/// The machine's RAM and how much of it a program could still take without anything going to the
+/// page file, in bytes.
+#[cfg(windows)]
+pub(crate) fn machine() -> Option<[u64; 2]> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: all-zero is a valid value of this plain C struct, its length is set as the call
+    // requires, and the call only writes into it.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0)
+            .then_some([status.ullTotalPhys, status.ullAvailPhys])
+    }
+}
+
+/// The private memory Windows has promised this process, in bytes: in RAM, in the page file, or not
+/// touched yet.
+#[cfg(windows)]
+pub(crate) fn committed() -> Option<u64> {
+    Some(counters()?.PrivateUsage as u64)
+}
+
 /// The private memory this process holds in RAM, all it holds in RAM and the machine's RAM, in
 /// bytes.
 #[cfg(windows)]
 pub fn usage() -> Option<[u64; 3]> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let counters = counters()?;
     let resident = counters.WorkingSetSize as u64;
     let private = match counters.PrivateWorkingSetSize {
@@ -36,14 +57,7 @@ pub fn usage() -> Option<[u64; 3]> {
         0 => (counters.PrivateUsage as u64).min(resident),
         bytes => bytes as u64,
     };
-    // SAFETY: all-zero is a valid value of this plain C struct, its length is set as the call
-    // requires, and the call only writes into it.
-    let ram = unsafe {
-        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
-        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys)
-    }?;
-    Some([private, resident, ram])
+    Some([private, resident, machine()?[0]])
 }
 
 /// [`usage`]'s counters: not read on this system.
@@ -62,8 +76,32 @@ pub fn resident_bytes() -> Option<u64> {
     Some(pages * u64::try_from(page).ok()?)
 }
 
+/// The memory this process holds in RAM, in bytes. iOS has no `proc_pidinfo` in libc: the Mach
+/// task's basic info instead.
+#[cfg(target_os = "ios")]
+#[allow(deprecated)]
+pub fn resident_bytes() -> Option<u64> {
+    unsafe extern "C" {
+        // libc declares it for macOS only.
+        static mach_task_self_: libc::mach_port_t;
+    }
+    let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+    // SAFETY: all-zero is a valid value of this plain C struct; task_info writes at most `count`
+    // natural_t words into it.
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let ok = libc::task_info(
+            mach_task_self_,
+            libc::MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast(),
+            &raw mut count,
+        );
+        (ok == libc::KERN_SUCCESS).then_some(info.resident_size)
+    }
+}
+
 /// The memory this process holds in RAM, in bytes.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub fn resident_bytes() -> Option<u64> {
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     // SAFETY: all-zero is a valid value of this plain C struct, and the call writes at most `size`

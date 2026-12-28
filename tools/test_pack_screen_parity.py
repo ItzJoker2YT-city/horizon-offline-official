@@ -108,8 +108,9 @@ def cases(count):
                 return rng.choice([left, right]) + rng.randint(0, 199), rng.randint(top, top + 16)
             return rng.randint(0, width - 1), rng.randint(0, bottom - 1)
         def safe(x, y):
-            # Not the Open Pack Folder button: vanilla would open the folder.
-            return not (cx - 154 <= x < cx - 4 and height - 26 <= y < height - 6)
+            # Not the Open Pack Folder button: vanilla would open the folder. Nor Done: it closes the screen, which
+            # frees its pack icons, and nothing is left to compare.
+            return not ((cx - 154 <= x < cx - 4 or cx + 4 <= x < cx + 154) and height - 26 <= y < height - 6)
         actions = []
         for _ in range(rng.choice([0, 1, 2, 4, 8, 14])):
             r = rng.random()
@@ -134,6 +135,14 @@ def cases(count):
                     'lang': clock.choice(LANGS) if clock.random() < 0.2 else 'en_us',
                     # Util.getMillis: 0, a scroll period or two, or days of uptime.
                     'now': clock.choice([0, clock.randrange(0, 30_000), clock.randrange(0, 2**31)])})
+    for width, height in [(320, 240), (854, 480)]:
+        for cancel in [False, True]:
+            actions = [{'type': 'drop', 'paths': ['Faithful.zip', 'My Pack']}]
+            if cancel:
+                actions.append({'type': 'click', 'x': width // 2 + 10, 'y': height // 2 + 20})
+            out.append({'width': width, 'height': height, 'inWorld': False,
+                        'packs': [], 'selected': [], 'actions': actions, 'mouse': [-1, -1],
+                        'blink': 0, 'title': 'resourcePack.title', 'lang': 'en_us', 'now': 0})
     return out
 
 

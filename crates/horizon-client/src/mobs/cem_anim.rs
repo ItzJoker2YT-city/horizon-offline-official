@@ -10,6 +10,7 @@
 //! `global_varb.*` every entity shares, and `render.*`, which nothing reads back yet.
 
 use super::{Mob, Part, anim::Poses, anim::State};
+use horizon_core::use_animation::UseAnimation;
 use horizon_optifine::cem::expr::{Expr, compile};
 use std::{
     cell::{Cell, RefCell},
@@ -61,6 +62,7 @@ params! {
     "is_on_ground" => OnGround, "is_on_head" => OnHead, "is_on_shoulder" => OnShoulder,
     "is_ridden" => Ridden, "is_riding" => Riding, "is_sitting" => Sitting,
     "is_sneaking" => Sneaking, "is_sprinting" => Sprinting, "is_tamed" => Tamed,
+    "is_gliding" => Gliding,
     "is_wet" => Wet, "is_climbing" => Climbing, "is_blocking" => Blocking,
     "is_crawling" => Crawling, "is_jumping" => Jumping, "is_swimming" => Swimming,
     "is_right_handed" => RightHanded, "is_swinging_right_arm" => SwingingRight,
@@ -151,6 +153,11 @@ pub fn in_gui<R>(draw: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(IN_GUI.replace(true));
     draw()
+}
+
+/// Whether this thread draws a screen's preview of an entity ([`in_gui`]).
+pub(crate) fn drawing_in_gui() -> bool {
+    IN_GUI.get()
 }
 
 /// A part an animation names: its `Poses` name and its first slot.
@@ -444,7 +451,13 @@ impl Animation {
     }
 
     /// `run` for the entity `id` in the frame `counter`, whose parameters `fill` writes.
-    fn run_with(&self, id: u32, counter: u32, fill: impl FnOnce(&mut [f32]), poses: &mut Poses) {
+    pub(super) fn run_with(
+        &self,
+        id: u32,
+        counter: u32,
+        fill: impl FnOnce(&mut [f32]),
+        poses: &mut Poses,
+    ) {
         let preview = IN_GUI.get();
         SLOTS.with_borrow_mut(|slots| {
             slots.clear();
@@ -591,13 +604,13 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
         _ => m.extra.pose == 3 || (m.species() == super::Species::Drowned && m.extra.flag),
     };
     // The arm the current swing moves: the main arm unless the swing named its hand.
-    let swinging = m.ai.swinging || m.extra.swing_right_arm.is_some();
+    let swinging = m.is_swinging();
     let swing_right = m.extra.swing_right_arm.unwrap_or(!m.main_arm_left());
     // `HumanoidArm`'s items: the main hand is on the main arm.
     let (right_hand, left_hand) = if m.main_arm_left() {
-        (&m.extra.off_hand, &m.extra.main_hand)
+        (m.extra.off_hand_id(), m.extra.main_hand_id())
     } else {
-        (&m.extra.main_hand, &m.extra.off_hand)
+        (m.extra.main_hand_id(), m.extra.off_hand_id())
     };
     for (i, (_, p)) in PARAMS.iter().enumerate() {
         use Param::*;
@@ -617,8 +630,14 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
             PosX => m.position.x as f32,
             PosY => m.position.y as f32,
             PosZ => m.position.z as f32,
-            RotX => m.head_pitch,
-            RotY => m.body_yaw,
+            // EMF's getEntityRX/RY: radians, lerped within the tick (`Mth.rotLerp`) from the
+            // pitch and the body yaw. A pack's turn-in-place counter-rotation reads it.
+            RotX => (m.previous_head_pitch
+                + super::living::wrap(m.head_pitch - m.previous_head_pitch) * s.partial)
+                .to_radians(),
+            RotY => (m.previous_body_yaw
+                + super::living::wrap(m.body_yaw - m.previous_body_yaw) * s.partial)
+                .to_radians(),
             Id => m.id as f32,
             // OptiFine's `time` loops at 27720 ticks to keep float precision.
             Time => (frame.time % 27720.0) as f32,
@@ -630,8 +649,9 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
             PlayerX => frame.player[0] as f32,
             PlayerY => frame.player[1] as f32,
             PlayerZ => frame.player[2] as f32,
-            PlayerRotX => frame.player_rot[0],
-            PlayerRotY => frame.player_rot[1],
+            // EMF's getPlayerRX/RY: radians too.
+            PlayerRotX => frame.player_rot[0].to_radians(),
+            PlayerRotY => frame.player_rot[1].to_radians(),
             // The model's matching random-model rule (`optifine/cem/<name>.properties`),
             // whose number the animations read: a grazing cow reads 2.
             RuleIndex => rule_index,
@@ -673,17 +693,13 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
             ThirdPersonReversed => flag(frame.third_person_reversed),
             RightHanded => flag(!m.main_arm_left()),
             // The tamed animals' DATA_FLAGS_ID, and the species that keep their own.
-            Sitting => flag(match m.species() {
-                super::Species::Fox => super::fox::flag(m, super::fox::SITTING),
-                super::Species::Panda => super::panda::is_sitting(m),
-                super::Species::Camel | super::Species::CamelHusk => super::camel::sitting(m),
-                _ => m.extra.sitting,
-            }),
+            Sitting => flag(m.sitting().unwrap_or(m.extra.sitting_pose)),
             Tamed => flag(m.extra.tame),
             Sprinting => flag(m.extra.sprinting),
+            Gliding => flag(m.extra.fall_flying),
             Sneaking => flag(m.extra.crouching),
             // A player's `isBlocking`: the item in use blocks attacks.
-            Blocking => flag(m.extra.blocking),
+            Blocking => flag(m.extra.use_animation == UseAnimation::Block),
             // `isVisuallyCrawling`: the swimming pose out of water.
             Crawling => flag(swim_pose && !m.fluids.in_water),
             Swimming => flag(swim_pose),
@@ -984,13 +1000,14 @@ mod tests {
     fn the_flags_come_from_the_synced_mob_fields() {
         let mut m = mob();
         m.ai.aggressive = true;
-        m.extra.sitting = true;
+        m.extra.sitting_pose = true;
         m.extra.tame = true;
         m.extra.sprinting = true;
+        m.extra.fall_flying = true;
         m.extra.crouching = true;
         // The player's main hand option set to left.
         m.extra.main_hand_left = true;
-        m.extra.blocking = true;
+        m.extra.use_animation = UseAnimation::Block;
         // The swimming pose out of water: crawling.
         m.extra.pose = 3;
         m.extra.using_item = 3;
@@ -1009,15 +1026,33 @@ mod tests {
                  + is_crawling * 128 + is_swimming * 256 + is_using_item * 512 \
                  + is_holding_item_right * 1024 + is_holding_item_left * 2048 \
                  + is_swinging_right_arm * 4096 + is_swinging_left_arm * 8192 \
-                 + is_ridden * 16384",
+                 + is_ridden * 16384 + is_gliding * 32768",
             )],
         );
         let mut poses = Poses::new(&model);
         animation.run_in(&Frame::default(), &m, &still(), &mut poses);
         assert_eq!(
             poses.get("root")[0],
-            (31 + 64 + 128 + 256 + 512 + 2048 + 8192 + 16384) as f32
+            (31 + 64 + 128 + 256 + 512 + 2048 + 8192 + 16384 + 32768) as f32
         );
+    }
+
+    /// EMF's `rot_x`/`rot_y`: radians, lerped within the tick the short way round. A body
+    /// turning from 170 to -170 degrees reads 180 halfway, not -0.
+    #[test]
+    fn rot_y_and_rot_x_are_lerped_radians() {
+        let mut m = mob();
+        (m.previous_body_yaw, m.body_yaw) = (170.0, -170.0);
+        (m.previous_head_pitch, m.head_pitch) = (10.0, 30.0);
+        let model = bone("root", vec![]);
+        let animation = animate(&model, &[("root.tx", "rot_y"), ("root.ty", "rot_x")]);
+        let mut s = still();
+        s.partial = 0.5;
+        let mut poses = Poses::new(&model);
+        animation.run_in(&Frame::default(), &m, &s, &mut poses);
+        let [x, y] = [poses.get("root")[0], poses.get("root")[1]];
+        assert!((x - std::f32::consts::PI).abs() < 1e-4, "rot_y read {x}");
+        assert!((y - 20f32.to_radians()).abs() < 1e-4, "rot_x read {y}");
     }
 
     #[test]
@@ -1244,5 +1279,62 @@ mod tests {
         set_frame(Frame::default());
         let c = counter();
         assert_eq!([b.wrapping_sub(a), c.wrapping_sub(b)], [1, 1]);
+    }
+
+    #[test]
+    fn is_sitting_expression_matches_each_species_sitting_helper() {
+        use crate::mobs::{Species, fox, panda};
+        let model = bone("root", vec![]);
+        let animation = animate(&model, &[("root.tx", "is_sitting")]);
+        let eval = |m: &Mob| {
+            let mut poses = Poses::new(&model);
+            animation.run_in(&Frame::default(), m, &still(), &mut poses);
+            poses.get("root")[0]
+        };
+        let mob_of = |species| {
+            let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+            kind.species = species;
+            Mob::new(
+                1,
+                std::sync::Arc::new(kind),
+                horizon_core::geometry::Vec3::ZERO,
+                0.0,
+            )
+        };
+
+        let mut fox = mob_of(Species::Fox);
+        assert_eq!(fox.sitting(), Some(false));
+        assert_eq!(eval(&fox), 0.0);
+        fox.extra.ints[0] = fox::CROUCHING;
+        assert_eq!(fox.sitting(), Some(false));
+        assert_eq!(eval(&fox), 0.0);
+        fox.extra.ints[0] = fox::SITTING;
+        assert_eq!(fox.sitting(), Some(true));
+        assert_eq!(eval(&fox), 1.0);
+
+        let mut panda = mob_of(Species::Panda);
+        assert_eq!(panda.sitting(), Some(false));
+        assert_eq!(eval(&panda), 0.0);
+        panda::set_flags(&mut panda, panda::FLAG_SIT);
+        assert_eq!(panda.sitting(), Some(true));
+        assert_eq!(eval(&panda), 1.0);
+
+        let mut camel = mob_of(Species::Camel);
+        assert_eq!(camel.sitting(), Some(false));
+        assert_eq!(eval(&camel), 0.0);
+        camel.extra.camel_sitting = true;
+        assert_eq!(camel.sitting(), Some(true));
+        assert_eq!(eval(&camel), 1.0);
+
+        let mut wolf = mob_of(Species::Wolf);
+        assert_eq!(wolf.sitting(), Some(false));
+        assert_eq!(eval(&wolf), 0.0);
+        wolf.extra.sitting_pose = true;
+        assert_eq!(wolf.sitting(), Some(true));
+        assert_eq!(eval(&wolf), 1.0);
+
+        let cow = mob_of(Species::Cow);
+        assert_eq!(cow.sitting(), None);
+        assert_eq!(eval(&cow), 0.0);
     }
 }

@@ -57,7 +57,7 @@ import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
 import net.minecraft.network.protocol.handshake.HandshakeProtocols;
-import net.minecraft.network.protocol.login.ClientboundLoginCompressionPacket;
+import net.minecraft.network.protocol.login.ClientboundSetupCompressionPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginFinishedPacket;
 import net.minecraft.network.protocol.login.LoginProtocols;
@@ -97,7 +97,10 @@ import net.minecraft.world.phys.Vec3;
  * players on|off} (whether each player also records the other players added
  * to and removed from its level, and its own respawns into a dimension),
  * {@code chat on|off} (whether the system chat each player receives is
- * recorded too, as component JSON), {@code state on|off} (whether each player
+ * recorded too, as component JSON), {@code disconnects on|off} (whether the
+ * disconnect component is also recorded as JSON, which keeps a translatable's
+ * key and parameters and an empty literal distinct from the rendered text),
+ * {@code state on|off} (whether each player
  * also records what the server changes about it: its game mode, teleports,
  * motion, inventory slots, effects and death) and {@code end}, which writes each
  * player's lines to OUT. {@code boats on|off} records boat paddle metadata;
@@ -105,14 +108,24 @@ import net.minecraft.world.phys.Vec3;
  * {@code paddle NAME LEFT RIGHT} sends the two boolean paddle states;
  * {@code sounds on|off} records typed sound packets and their complete payloads;
  * {@code events on|off} records each level event: its id, block and data;
+ * {@code motions on|off} records where each item entity starts and how it moves;
+ * {@code click-entity NAME TYPE} and {@code hit-entity NAME TYPE} use and hit the
+ * entity of that type added to the level last, {@code click-entity-off} with the offhand;
  * {@code spawns on|off} records each entity other than a player added to the
- * level, by type and position.
+ * level, by type and position; {@code damage on|off} records each
+ * ClientboundDamageEventPacket's entity id, so a harness can tell a hit
+ * from a miss by its presence in a step.
  */
 public final class LocatorBarClient {
     private static volatile boolean tickSteps;
+    private static volatile boolean ownPoses;
+    private static volatile boolean selfMetadata;
+    private static volatile boolean trackPoses;
+    private static final Map<UUID, Integer> LOGIN_IDS = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile String step = "start";
     private static volatile boolean players;
     private static volatile boolean chat;
+    private static volatile boolean disconnects;
     private static volatile boolean flatChat;
     private static volatile boolean advancements;
     private static volatile boolean listSyncs;
@@ -124,11 +137,13 @@ public final class LocatorBarClient {
     private static volatile boolean sounds;
     private static volatile boolean events;
     private static volatile boolean spawns;
+    private static volatile boolean motions;
+    private static volatile boolean damage;
     private static volatile boolean menus;
     private static volatile boolean components;
     private static com.google.gson.JsonArray spans(net.minecraft.network.chat.Component message) {
         com.google.gson.JsonArray out = new com.google.gson.JsonArray();
-        message.visit((style, text) -> {
+        message.visitWithoutResult((style, text) -> {
             if (text.isEmpty()) {
                 return java.util.Optional.empty();
             }
@@ -200,7 +215,14 @@ public final class LocatorBarClient {
                         players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundPlayerAbilitiesPacket(abilities));
                     }
                     case "ticksteps" -> tickSteps = w[1].equals("on");
+                    case "poses" -> ownPoses = w[1].equals("on");
+                    case "selfmetadata" -> selfMetadata = w[1].equals("on");
+                    case "trackposes" -> trackPoses = w[1].equals("on");
                     case "still" -> players.get(w[1]).still();
+                    case "fallmove" -> {
+                        String[] a = w[2].split(" ");
+                        players.get(w[1]).fallmove(Double.parseDouble(a[0]), Double.parseDouble(a[1]), Double.parseDouble(a[2]), Boolean.parseBoolean(a[3]));
+                    }
                     case "respawn" -> players.get(w[1]).send(new net.minecraft.network.protocol.game.ServerboundClientCommandPacket(
                         net.minecraft.network.protocol.game.ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
                     case "use-on" -> {
@@ -208,6 +230,10 @@ public final class LocatorBarClient {
                         players.get(w[1]).useOn(new net.minecraft.core.BlockPos(Integer.parseInt(a[0]), Integer.parseInt(a[1]), Integer.parseInt(a[2])));
                     }
                     case "use" -> players.get(w[1]).use(Float.parseFloat(w[2]));
+                    case "click-entity" -> players.get(w[1]).click(w[2], net.minecraft.world.InteractionHand.MAIN_HAND);
+                    case "click-entity-off" -> players.get(w[1]).click(w[2], net.minecraft.world.InteractionHand.OFF_HAND);
+                    case "hit-entity" -> players.get(w[1]).hit(w[2]);
+                    case "motions" -> motions = w[1].equals("on");
                     case "stab" -> players.get(w[1]).stab();
                     case "arc" -> players.get(w[1]).arc(Integer.parseInt(w[2]));
                     case "sprint" -> players.get(w[1]).sprint();
@@ -248,6 +274,7 @@ public final class LocatorBarClient {
                     case "quit" -> players.get(w[1]).close();
                     case "players" -> LocatorBarClient.players = w[1].equals("on");
                     case "chat" -> chat = w[1].equals("on");
+                    case "disconnects" -> disconnects = w[1].equals("on");
                     case "flat-chat" -> flatChat = w[1].equals("on");
                     case "advancements" -> advancements = w[1].equals("on");
                     case "list-syncs" -> listSyncs = w[1].equals("on");
@@ -271,6 +298,7 @@ public final class LocatorBarClient {
                     case "sounds" -> sounds = w[1].equals("on");
                     case "events" -> events = w[1].equals("on");
                     case "spawns" -> spawns = w[1].equals("on");
+                    case "damage" -> damage = w[1].equals("on");
                     case "end" -> {
                         writeSessions(output, sessions);
                         for (Player p : sessions) p.close();
@@ -357,6 +385,7 @@ public final class LocatorBarClient {
         private final java.util.Set<Integer> boatIds = new java.util.HashSet<>();
         private final Map<Integer, String> entityTypes = new java.util.HashMap<>();
         private final Map<Integer, String> seen = new java.util.HashMap<>();
+        private final Map<Integer, UUID> trackedProfiles = new java.util.HashMap<>();
         private final Object replyLock = new Object();
         private int replies;
         private int syncs;
@@ -549,6 +578,18 @@ public final class LocatorBarClient {
                     net.minecraft.core.Direction.UP, pos, false), ++sequence));
         }
 
+        private final Map<String, Integer> latest = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** Right-clicks the entity of `type` that was added to the level last. */
+        void click(String type, net.minecraft.world.InteractionHand hand) throws Exception {
+            send(new net.minecraft.network.protocol.game.ServerboundInteractPacket(latest.get(type), hand, Vec3.ZERO, false));
+        }
+
+        /** Hits the entity of `type` that was added to the level last. */
+        void hit(String type) throws Exception {
+            send(new net.minecraft.network.protocol.game.ServerboundAttackPacket(latest.get(type)));
+        }
+
         void stab() throws Exception {
             send(new net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
                 net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.STAB,
@@ -595,6 +636,17 @@ public final class LocatorBarClient {
             position = new PositionMoveRotation(new Vec3(start.x, y, z), Vec3.ZERO, at.yRot(), at.xRot());
         }
 
+        /** One position in a client tick of its own: the server takes one position per client tick. */
+        void fallmove(double x, double y, double z, boolean ground) throws Exception {
+            PositionMoveRotation before = position;
+            Vec3 to = new Vec3(x, y, z);
+            send(net.minecraft.network.protocol.game.ServerboundClientTickEndPacket.INSTANCE);
+            send(new ServerboundMovePlayerPacket.PosRot(to, before.yRot(), before.xRot(), ground, false));
+            send(net.minecraft.network.protocol.game.ServerboundClientTickEndPacket.INSTANCE);
+            position = new PositionMoveRotation(to, Vec3.ZERO, before.yRot(), before.xRot());
+            record("fallmove " + x + " " + y + " " + z + " " + ground);
+        }
+
         void still() throws Exception {
             PositionMoveRotation at = position;
             // A tick of its own: the server takes one position per client tick (receivedPositionThisTick).
@@ -618,15 +670,17 @@ public final class LocatorBarClient {
             outbound = LoginProtocols.SERVERBOUND;
             inbound = LoginProtocols.CLIENTBOUND;
             send(new ServerboundHelloPacket(name, UUIDUtil.createOfflinePlayerUUID(name)));
+            int pendingCompression = -1;
             while (true) {
                 Packet<?> p = read().packet;
-                if (p instanceof ClientboundLoginCompressionPacket c) {
-                    threshold = c.getCompressionThreshold();
+                if (p instanceof ClientboundSetupCompressionPacket c) {
+                    pendingCompression = c.compressionThreshold();
                 } else if (p instanceof ClientboundLoginFinishedPacket finished) {
                     profileUuid = finished.gameProfile().id();
                     profileName = finished.gameProfile().name();
                     if (advancements) record("adv-login " + profileName + " " + profileUuid);
                     send(ServerboundLoginAcknowledgedPacket.INSTANCE);
+                    if ((finished.options() & 2) != 0) threshold = pendingCompression;
                     break;
                 } else if (p instanceof ClientboundLoginDisconnectPacket d) {
                     throw new IllegalStateException("login refused: " + d.reason().getString());
@@ -667,6 +721,57 @@ public final class LocatorBarClient {
             Thread reader = new Thread(this::play, name);
             reader.setDaemon(true);
             reader.start();
+        }
+
+        // Test-only facts from already fully decoded official packets, never expected fixture values.
+        private void recordTargetTrack(Packet<?> p, byte[] payload) {
+            if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
+                && a.getType() == net.minecraft.world.entity.EntityTypes.PLAYER) {
+                trackedProfiles.put(a.getId(), a.getUUID());
+                record("track-add " + a.getUUID() + " " + a.getId() + " login=" + LOGIN_IDS.get(a.getUUID())
+                    + " xyz=" + Double.toHexString(a.getX()) + "," + Double.toHexString(a.getY()) + "," + Double.toHexString(a.getZ())
+                    + " payload_hex=" + java.util.HexFormat.of().formatHex(payload));
+            }
+            if (p instanceof net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket removed) {
+                removed.entityIds().forEach(entity -> {
+                    UUID target = trackedProfiles.remove(entity);
+                    if (target != null) record("track-remove " + target + " " + entity
+                        + " payload_hex=" + java.util.HexFormat.of().formatHex(payload));
+                });
+            }
+            if (p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket data) {
+                UUID target = trackedProfiles.get(data.id());
+                if (target != null) {
+                    for (var value : data.packedItems()) {
+                        if (value.value() instanceof net.minecraft.world.entity.Pose pose) {
+                            record("track-pose " + target + " " + data.id() + " login=" + LOGIN_IDS.get(target)
+                                + " metadata=" + value.id() + " value=" + pose.name()
+                                + " payload_hex=" + java.util.HexFormat.of().formatHex(payload));
+                        }
+                    }
+                }
+            }
+            if (p instanceof net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket data) {
+                UUID target = trackedProfiles.get(data.getEntityId());
+                if (target != null) {
+                    for (var attribute : data.getValues()) {
+                        String key = attribute.attribute().unwrapKey().orElseThrow().identifier().toString();
+                        if (key.equals("minecraft:scale")) {
+                            var modifiers = new com.google.gson.JsonArray();
+                            for (var modifier : attribute.modifiers()) {
+                                var item = new com.google.gson.JsonObject();
+                                item.addProperty("id", modifier.id().toString());
+                                item.addProperty("amount_bits", Long.toHexString(Double.doubleToRawLongBits(modifier.amount())));
+                                item.addProperty("operation", modifier.operation().name());
+                                modifiers.add(item);
+                            }
+                            record("track-scale " + target + " " + data.getEntityId() + " login=" + LOGIN_IDS.get(target)
+                                + " base_bits=" + Long.toHexString(Double.doubleToRawLongBits(attribute.base()))
+                                + " modifiers=" + modifiers + " payload_hex=" + java.util.HexFormat.of().formatHex(payload));
+                        }
+                    }
+                }
+            }
         }
 
         private void recordMenu(Packet<?> p, byte[] payload) throws Exception {
@@ -710,9 +815,21 @@ public final class LocatorBarClient {
                     value.addProperty("flags", entry.flags());
                     value.add("display", net.minecraft.world.item.crafting.display.RecipeDisplay.CODEC.encodeStart(
                         ParityData.access.createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE), entry.contents().display()).getOrThrow());
+                    var contents = entry.contents();
+                    if (contents.group().isPresent()) value.addProperty("group", contents.group().getAsInt());
+                    value.addProperty("category", net.minecraft.core.registries.BuiltInRegistries.RECIPE_BOOK_CATEGORY
+                        .getKey(contents.category()).toString());
+                    contents.craftingRequirements().ifPresent(list -> value.add("requirements",
+                        net.minecraft.world.item.crafting.Ingredient.CODEC.listOf().encodeStart(
+                            ParityData.access.createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE), list).getOrThrow()));
                     entries.add(value);
                 }
                 j.add("entries", entries);
+            } else if (p instanceof net.minecraft.network.protocol.game.ClientboundRecipeBookRemovePacket c) {
+                j.addProperty("kind", "recipes-removed");
+                var ids = new com.google.gson.JsonArray();
+                for (var id : c.recipes()) ids.add(id.index());
+                j.add("ids", ids);
             } else if (p instanceof net.minecraft.network.protocol.game.ClientboundPlaceGhostRecipePacket c) {
                 j.addProperty("kind", "ghost");
                 j.addProperty("window", c.containerId());
@@ -737,6 +854,10 @@ public final class LocatorBarClient {
                     Packet<?> p = r.packet;
                     if (p instanceof net.minecraft.network.protocol.game.ClientboundLoginPacket l) {
                         id = l.playerId();
+                        if (trackPoses) {
+                            LOGIN_IDS.put(profileUuid, id);
+                            record("pose-login " + profileUuid + " " + id + " payload_hex=" + java.util.HexFormat.of().formatHex(r.payload));
+                        }
                     }
                     if (tickSteps && p instanceof net.minecraft.network.protocol.game.ClientboundTickingStepPacket t)
                         record("tick-step " + t.tickSteps());
@@ -763,6 +884,40 @@ public final class LocatorBarClient {
                         j.addProperty("payload_hex", java.util.HexFormat.of().formatHex(r.payload));
                         record("sound-wire " + j);
                     }
+if (ownPoses && p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket data
+    && data.id() == id) {
+    for (var value : data.packedItems()) {
+        if (value.value() instanceof net.minecraft.world.entity.Pose actualPose) {
+            record("own-pose " + data.id() + " " + value.id() + " " + actualPose.name()
+                + " payload_hex=" + java.util.HexFormat.of().formatHex(r.payload));
+        }
+    }
+}
+
+                    if (selfMetadata && p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket data
+                        && data.id() == id) {
+                        var frame = new com.google.gson.JsonObject();
+                        frame.addProperty("profile_uuid", profileUuid.toString());
+                        frame.addProperty("login_entity_id", id);
+                        frame.addProperty("packet_entity_id", data.id());
+                        frame.addProperty("payload_hex", java.util.HexFormat.of().formatHex(r.payload));
+                        var values = new com.google.gson.JsonArray();
+                        for (var value : data.packedItems()) {
+                            var item = new com.google.gson.JsonObject();
+                            item.addProperty("index", value.id());
+                            item.addProperty("java_type", (value.value() == null ? "null" : value.value().getClass().getName()));
+                            if (value.value() instanceof net.minecraft.world.entity.Pose actualPose)
+                                item.addProperty("pose", actualPose.name());
+                            if (value.value() instanceof Byte actualByte)
+                                item.addProperty("byte_bits", Byte.toUnsignedInt(actualByte));
+                            if (value.value() instanceof Float actualFloat)
+                                item.addProperty("float_bits", Integer.toHexString(Float.floatToRawIntBits(actualFloat)));
+                            values.add(item);
+                        }
+                        frame.add("ordered_values", values);
+                        record("self-metadata " + frame);
+                    }
+                    if (trackPoses) recordTargetTrack(p, r.payload);
                     if (state) recordState(p);
                     if (menus) recordMenu(p, r.payload);
                     if (components) {
@@ -793,10 +948,20 @@ public final class LocatorBarClient {
                             }
                         }
                     }
+                    if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a) {
+                        latest.put(net.minecraft.world.entity.EntityType.getKey(a.getType()).toString(), a.getId());
+                        if (motions && a.getType() == net.minecraft.world.entity.EntityTypes.ITEM) {
+                            record(String.format(java.util.Locale.ROOT, "item %.3f %.3f %.3f moving %.4f %.4f %.4f",
+                                a.getX(), a.getY(), a.getZ(), a.getMovement().x, a.getMovement().y, a.getMovement().z));
+                        }
+                    }
                     if (spawns && p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
                         && a.getType() != net.minecraft.world.entity.EntityTypes.PLAYER) {
                         record(String.format(java.util.Locale.ROOT, "spawn %s %.4f %.4f %.4f",
                             net.minecraft.world.entity.EntityType.getKey(a.getType()), a.getX(), a.getY(), a.getZ()));
+                    }
+                    if (damage && p instanceof net.minecraft.network.protocol.game.ClientboundDamageEventPacket d) {
+                        record("damage " + d.entityId());
                     }
                     if (p instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket a
                         && a.getType() == net.minecraft.world.entity.EntityTypes.PLAYER) {
@@ -876,6 +1041,11 @@ public final class LocatorBarClient {
                         send(new ServerboundChunkBatchReceivedPacket(64.0F));
                     } else if (p instanceof ClientboundDisconnectPacket d) {
                         record("disconnected " + d.reason().getString());
+                        if (disconnects) {
+                            record("disconnected-json " + net.minecraft.network.chat.ComponentSerialization.CODEC.encodeStart(
+                                ParityData.access.createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE),
+                                d.reason()).getOrThrow());
+                        }
                         return;
                     }
                 }

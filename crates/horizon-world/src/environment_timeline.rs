@@ -7,6 +7,29 @@ use horizon_core::{geometry::trig, jmath};
 use serde_json::Value as Json;
 
 /// `Mth.square` / `Mth.cube`.
+/// `Codec.INT` as vanilla reads a data pack's JSON: any number through Gson's
+/// `LazilyParsedNumber.intValue`, so `24000.0` is 24000. A fraction goes toward zero and a
+/// whole number past the int range keeps its low 32 bits (`BigDecimal.intValue`). A
+/// multi-version proxy sends a timeline's ticks as doubles, which reach this as JSON
+/// numbers with a fraction part; NbtOps reads those through `Double.intValue`, the same
+/// inside the int range.
+fn codec_int(v: &Json) -> Option<i32> {
+    if let Some(i) = v.as_i64() {
+        return Some(i as i32);
+    }
+    if let Some(u) = v.as_u64() {
+        return Some(u as i32);
+    }
+    let whole = v.as_f64()?.trunc();
+    // Beyond i64, the remainder by 2^32 is exact and keeps the same low bits.
+    let whole = if whole.abs() < 9.0e18 {
+        whole
+    } else {
+        whole % 4_294_967_296.0
+    };
+    Some(whole as i64 as i32)
+}
+
 fn square(x: f32) -> f32 {
     x * x
 }
@@ -36,11 +59,30 @@ const PI: f32 = std::f64::consts::PI as f32;
 /// negative default NaN), which `-` makes positive and `+ 1.0F` keeps. LLVM may fold `-r + 1.0` into `1.0 - r`,
 /// whose NaN keeps the root's sign, so the NaN is returned before the addition.
 fn in_circ(x: f32) -> f32 {
-    let negated = (-f64::from(1.0 - x * x).sqrt()) as f32;
-    if negated.is_nan() {
-        return f32::from_bits(0x7fc0_0000);
+    let radicand = f64::from(1.0 - x * x);
+    if radicand < 0.0 {
+        const IN_CIRC_NAN: u32 = if cfg!(target_arch = "aarch64") {
+            0xffc0_0000
+        } else {
+            0x7fc0_0000
+        };
+        return f32::from_bits(IN_CIRC_NAN);
     }
-    negated + 1.0
+    ((-radicand.sqrt()) as f32) + 1.0
+}
+
+fn out_circ(x: f32) -> f32 {
+    let d = x - 1.0;
+    let radicand = f64::from(1.0 - d * d);
+    if radicand < 0.0 {
+        const OUT_CIRC_NAN: u32 = if cfg!(target_arch = "aarch64") {
+            0x7fc0_0000
+        } else {
+            0xffc0_0000
+        };
+        return f32::from_bits(OUT_CIRC_NAN);
+    }
+    radicand.sqrt() as f32
 }
 
 const EASINGS: [(&str, fn(f32) -> f32); 32] = [
@@ -159,9 +201,7 @@ const EASINGS: [(&str, fn(f32) -> f32); 32] = [
         1.0 + 2.701_58 * cube(x - 1.0) + 1.701_58 * square(x - 1.0)
     }),
     ("out_bounce", out_bounce),
-    ("out_circ", |x| {
-        f64::from(1.0 - square(x - 1.0)).sqrt() as f32
-    }),
+    ("out_circ", out_circ),
     ("out_cubic", |x| 1.0 - cube(1.0 - x)),
     ("out_elastic", |x| {
         if x == 0.0 {
@@ -331,12 +371,11 @@ impl Track {
             .map(|k| {
                 let ticks = k
                     .get("ticks")
-                    .and_then(Json::as_i64)
+                    .and_then(codec_int)
                     .ok_or("keyframe without ticks")?;
-                let ticks = i32::try_from(ticks)
-                    .ok()
-                    .filter(|t| *t >= 0)
-                    .ok_or("ticks must be non-negative")?;
+                if ticks < 0 {
+                    return Err("ticks must be non-negative".into());
+                }
                 let value = k.get("value").ok_or("keyframe without value")?;
                 Ok((ticks, Entry::with_modifier(attribute, op, value)?))
             })
@@ -368,6 +407,11 @@ impl Track {
             keyframes,
             easing,
         })
+    }
+
+    /// `KeyframeTrack.keyframes`' ticks, in order.
+    pub fn keyframe_ticks(&self) -> impl Iterator<Item = i32> + '_ {
+        self.keyframes.iter().map(|(ticks, _)| *ticks)
     }
 
     /// `KeyframeTrack.validatePeriod`: every keyframe within `[0; period]`.
@@ -490,6 +534,15 @@ pub struct Timeline {
     pub clock: String,
     pub period: Option<i32>,
     pub tracks: Vec<Track>,
+    /// `time_markers`: each id as written, with its ticks and `show_in_commands`.
+    pub markers: Vec<TimeMarker>,
+}
+
+/// `Timeline.TimeMarkerInfo`.
+pub struct TimeMarker {
+    pub id: String,
+    pub ticks: i32,
+    pub show_in_commands: bool,
 }
 
 impl Timeline {
@@ -505,12 +558,16 @@ impl Timeline {
         let period = match json.get("period_ticks") {
             None => None,
             Some(p) => Some(
-                p.as_i64()
-                    .and_then(|p| i32::try_from(p).ok())
+                codec_int(p)
                     .filter(|p| *p > 0)
                     .ok_or("period_ticks must be positive")?,
             ),
         };
+        for field in ["tracks", "time_markers"] {
+            if json.get(field).is_some_and(|v| !v.is_object()) {
+                return Err(format!("{field} must be a map"));
+            }
+        }
         let mut tracks = Vec::new();
         for (id, track) in json
             .get("tracks")
@@ -521,21 +578,31 @@ impl Timeline {
             let attribute = attribute(id).ok_or_else(|| format!("unknown attribute {id}"))?;
             tracks.push(Track::parse(attribute, track).map_err(|e| format!("{id}: {e}"))?);
         }
-        if let Some(period) = period {
-            for (id, marker) in json
-                .get("time_markers")
-                .and_then(Json::as_object)
-                .into_iter()
-                .flatten()
+        let mut markers = Vec::new();
+        for (id, marker) in json["time_markers"].as_object().into_iter().flatten() {
+            if marker
+                .get("show_in_commands")
+                .is_some_and(|v| !v.is_boolean())
             {
-                let ticks = marker
-                    .as_i64()
-                    .or_else(|| marker.get("ticks").and_then(Json::as_i64))
-                    .unwrap_or(-1);
-                if ticks < 0 || ticks >= i64::from(period) {
-                    return Err(format!("Time Marker {id} must be in range [0; {period})"));
-                }
+                return Err(format!("invalid show_in_commands for {id}"));
             }
+            // `Codec.either(NON_NEGATIVE_INT, FULL_CODEC)`: a bare number, or `{"ticks"}`.
+            let ticks = codec_int(marker)
+                .or_else(|| marker.get("ticks").and_then(codec_int))
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| format!("invalid ticks for {id}"))?;
+            if let Some(period) = period
+                && ticks >= period
+            {
+                return Err(format!("Time Marker {id} must be in range [0; {period})"));
+            }
+            markers.push(TimeMarker {
+                id: id.clone(),
+                ticks,
+                show_in_commands: marker["show_in_commands"].as_bool().unwrap_or(false),
+            });
+        }
+        if let Some(period) = period {
             for track in &tracks {
                 track.validate_period(period)?;
             }
@@ -544,6 +611,7 @@ impl Timeline {
             clock,
             period,
             tracks,
+            markers,
         })
     }
 
@@ -555,5 +623,28 @@ impl Timeline {
     /// `Timeline.getPeriodCount`: whole periods the clock has run.
     pub fn period_count(&self, total: i64) -> i32 {
         self.period.map_or(0, |p| (total / i64::from(p)) as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_domain_circ_easings_preserve_vanilla_nan_bits() {
+        let expected_in = if cfg!(target_arch = "aarch64") {
+            0xffc0_0000
+        } else {
+            0x7fc0_0000
+        };
+        let expected_out = if cfg!(target_arch = "aarch64") {
+            0x7fc0_0000
+        } else {
+            0xffc0_0000
+        };
+        let in_circ = Easing::parse(&serde_json::json!("in_circ")).unwrap();
+        let out_circ = Easing::parse(&serde_json::json!("out_circ")).unwrap();
+        assert_eq!(in_circ.apply(1.2).to_bits(), expected_in);
+        assert_eq!(out_circ.apply(-0.2).to_bits(), expected_out);
     }
 }

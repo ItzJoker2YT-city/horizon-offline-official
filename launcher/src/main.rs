@@ -3,9 +3,21 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use horizon_launcher_scenery::{art, glass, rain, scene, sky};
+mod blocks_chrome;
+mod blocks_play;
+mod blocks_settings;
+mod blocks_versions;
+mod launcher_messages;
+mod launcher_play;
+mod launcher_render;
+mod launcher_setup;
+mod widgets;
+pub(crate) use widgets::*;
+mod a11y;
 mod agents_page;
-mod art;
 mod blocks;
+mod build_mode;
 mod cli;
 mod cli_tools;
 mod collection;
@@ -14,12 +26,13 @@ mod console_page;
 mod crash_log;
 mod cull;
 mod datapacks_page;
-mod dev_options;
+mod developer_play;
 mod export_page;
 mod frame;
 mod game_tools;
+mod gamepad;
+mod gamescope;
 mod github_mods_page;
-mod glass;
 mod glass_account;
 mod glass_home;
 mod glass_home_lists;
@@ -28,12 +41,19 @@ mod glass_home_packs;
 mod glass_home_tabs;
 mod glass_instance;
 mod glass_instance_java;
+mod glass_instance_versions;
+mod glass_mod_states;
 mod glass_palette;
 mod glass_settings;
+mod glass_sheet;
 mod glass_shot_blur;
+mod glass_smp;
+mod glass_storage;
 mod glass_toast;
 mod glass_ui;
 mod glass_versions;
+mod glide;
+mod held_update_dialog;
 mod home;
 mod home_tabs;
 mod import_page;
@@ -41,6 +61,7 @@ mod instance_icons;
 mod instance_mods;
 mod instances_page;
 mod internet;
+mod jar_launch;
 mod language_page;
 mod launch_page;
 mod line_edit;
@@ -48,21 +69,28 @@ mod location_page;
 mod markdown;
 mod mcp;
 mod microsoft;
+mod mod_icons;
 mod modpacks_page;
 mod mods_page;
 mod mods_project;
 mod motion;
+mod move_window;
 mod multiplayer_page;
+mod native_consent;
 mod native_log_page;
+mod native_registry_consent;
+mod nav_strip;
 mod new_instance;
+mod notes_cache;
 mod owner_page;
 mod packs_page;
+mod pad_nav;
 mod partner;
 mod perf;
 mod picture_cache;
 mod plate;
+mod play_step;
 mod profile_heads;
-mod scene;
 mod screenshots_page;
 mod scrollbar;
 mod servers_page;
@@ -70,18 +98,21 @@ mod servers_page;
 mod setup_page;
 mod shell;
 mod shortcut_page;
-mod skin_page;
-mod sky;
 mod specimen;
 mod sticky;
 mod switch_page;
+#[cfg(test)]
+mod test_lock;
 mod theme;
 mod themes_page;
 mod titlebar;
 mod wardrobe_page;
+mod welcome;
 mod while_playing;
+mod window_root;
 mod worlds_page;
 
+use glass_ui::CutStraight as _;
 use gpui::{
     actions, div, ease_out_quint, prelude::*, px, relative, size, Animation, AnimationExt,
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
@@ -89,13 +120,15 @@ use gpui::{
     SharedString, Stateful, Subscription, Window, WindowBounds, WindowOptions,
 };
 use horizon_launcher::account::{self, Accounts, SignIn, SignInState};
-use horizon_launcher::backend::{self, Job, Msg, Release, Running, Settings, Updates};
+use horizon_launcher::backend::{self, Job, Msg, PlayFound, Release, Running, Settings, Updates};
 use horizon_launcher::build_import;
 use horizon_launcher::i18n::{self, tr, trf};
 use horizon_launcher::instances;
 use horizon_launcher::native_mods;
 use horizon_launcher::native_status;
+use horizon_launcher::storage;
 use horizon_launcher::telemetry;
+use native_consent::PendingConsent;
 use scrollbar::Scrollbar;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -185,29 +218,28 @@ enum SelfUpdate {
 /// The last game the launcher started ended badly: what it left behind.
 #[derive(Clone)]
 struct Crash {
+    /// The game folder of the run that produced this crash.
+    home: std::path::PathBuf,
     /// The crash report the run wrote, if it wrote one.
     report: Option<std::path::PathBuf>,
     /// One line on what went wrong: the report's error, else how the process ended.
     summary: String,
     copied: bool,
+    /// The game refused its folder leases before it started (exit 78): no game log exists.
+    leases_refused: bool,
+    /// The game refused its prepared resources: the version to prepare again, and the instance
+    /// to start once that is done ("Prepare again").
+    prepare: Option<(String, Option<String>)>,
+    recovery: Option<native_mods::Recovery>,
 }
 
-/// The opening: the wordmark holds at least `OPENING_HOLD` (until the release
-/// list is in, at most `OPENING_MAX`), then the launcher appears over `OPENING_REVEAL`.
-const OPENING_HOLD: Duration = horizon_theme::OPENING_HOLD;
-const OPENING_MAX: Duration = horizon_theme::OPENING_MAX;
-const OPENING_REVEAL: Duration = horizon_theme::OPENING_REVEAL;
-
-/// The phase of the opening at one moment: how far the reveal has gone, 0 to 1.
-struct Opening {
-    /// Set on the first frame, so a slow start does not eat into the hold.
-    started: Option<Instant>,
-    reveal: Option<Instant>,
-    focus: FocusHandle,
-}
-
-fn ease_out_cubic(x: f32) -> f32 {
-    horizon_theme::ease_out_cubic(x)
+/// What the Prepare error's notice offers to do about it.
+#[derive(Clone, Debug, PartialEq)]
+enum PrepareFix {
+    /// The version was deleted while the window was open: install it again.
+    Reinstall(String),
+    /// The Minecraft folders lack a library of the game: download the version's from Mojang.
+    Mojang(String),
 }
 
 enum Load<T> {
@@ -217,38 +249,107 @@ enum Load<T> {
 }
 
 const LOG_LINES: usize = 2000;
+/// A game folder and the graphics API notice it is due.
+type ApiNoticeOf = (std::path::PathBuf, Option<backend::api_fallback::Notice>);
+
+enum InstallSource {
+    Instance,
+    Manual(instances::ManualInstallTarget),
+    Update,
+}
+
+struct QueuedInstall {
+    release: Release,
+    source: InstallSource,
+}
+
+#[derive(Clone, Copy)]
+struct BuildImportRoute {
+    origin: Page,
+    dropped: bool,
+}
+
+struct PendingBuildImport {
+    path: std::path::PathBuf,
+    instance: instances::Instance,
+}
 
 struct Launcher {
     theme: Theme,
     page: Page,
+    /// The page under the glass Settings dialog: the last one shown before it opened.
+    behind: Page,
     /// How many times the page changed, for the page transition.
     switches: usize,
     content_scroll: Scrollbar,
+    /// The page's elastic edge past its top and end (`glide::Rubber`).
+    rubber: glide::Rubber,
+    /// The instance sheet's body.
+    sheet_scroll: Scrollbar,
+    /// The top bar's page tabs, including their horizontal overflow controls.
+    nav_strip: nav_strip::NavStrip,
     /// The glass Settings page's own scroll: its sections beside their list.
     settings_pane: gpui::ScrollHandle,
+    /// The glass Settings page's search, its focus and whether it has it.
+    settings_query: line_edit::LineEdit,
+    settings_query_focus: FocusHandle,
+    settings_query_focused: bool,
+    /// The tags whose "What's new" the glass Versions page shows open; None is the newest's.
+    whats_new_open: Option<std::collections::HashSet<String>>,
+    /// Explicit open/closed choice per Minecraft version on the Versions page (#23669).
+    /// Absent entries use the default (current open, earlier closed unless an error is shown).
+    versions_open: HashMap<String, bool>,
     /// The section the glass Settings list marked when last drawn (`glass_settings`).
     settings_marked: usize,
+    /// Window-space top of the Blocky Settings "Updates" heading, for scrolling straight to it.
+    blocks_updates_top: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
+    /// The Game version dropdown of the instance dialog and sheet is open.
+    version_menu: bool,
+    /// The instance dialog's Minecraft version picker is open (#23669).
+    minecraft_menu: bool,
+    /// The instance sheet's Storage: which instance was measured, and its size once known.
+    sheet_size: Option<(String, Option<u64>)>,
     /// The Mods page's project card, kept in view beside its list.
     mods_sticky: sticky::Sticky,
     /// The rows of the page's long list (Versions) last drawn.
     long_list: cull::Cull,
-    opening: Option<Opening>,
     updates: Updates,
     checked: Option<Instant>,
+    /// An update check is in flight (its thread has not answered yet): the
+    /// Settings tiles say "Checking…" instead of the last check's outcome.
+    checking_updates: bool,
     update_error: Option<String>,
     self_update: SelfUpdate,
     self_update_hidden: bool,
-    /// The Horizon version being installed as an update, and whether it becomes the selected one.
-    update_install: Option<(String, bool)>,
+    /// The restart for links.json's `min_launcher` was tried this start, or this launcher is
+    /// what one started: it isn't tried (again) before the next start.
+    min_restart_tried: bool,
+    /// The Horizon version being installed as an update: whether it becomes the selected one is
+    /// judged when it finishes.
+    update_install: Option<String>,
     /// The Horizon version being installed because an instance was made or saved to play it: it
     /// becomes the launcher's version only when the launcher has none.
     instance_install: Option<String>,
-    /// One for an instance waiting for the install running now to end.
-    install_next: Option<Release>,
+    /// The displayed instance when a manual install started.
+    manual_install_for: Option<instances::ManualInstallTarget>,
+    /// Pending downloads retain the reason and instance that requested them.
+    install_queue: VecDeque<QueuedInstall>,
+    /// The Stable build Home's Update is installing (`nightly::install_stable`).
+    stable_install: Option<Release>,
+    /// A Stable build whose download failed: not offered again until the release list is read
+    /// from the network (`backend::ReleaseSource::Network`).
+    stable_failed: Option<Release>,
+    /// Incremented on each Stable failure. An earlier list request cannot clear it.
+    stable_generation: u64,
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
+    /// "Horizon's update list is N days old", when the releases list is (`dist::stale_notice`).
+    stale_list: Option<String>,
     installed: Vec<String>,
+    /// Cached `research-lock.json` Minecraft version per installed tag, refreshed alongside
+    /// `installed` so render never touches disk.
+    installed_minecraft: HashMap<String, String>,
     installing: Option<(String, f32)>,
     /// The versions being deleted on background threads. Each is already out of `installed`, so
     /// nothing can launch, select or prepare it, and its row can't install or remove it again.
@@ -257,43 +358,111 @@ struct Launcher {
     /// What each installed version takes on disk, measured on a thread for the Versions page, and
     /// the installed list it was measured for.
     disk: Vec<(String, u64)>,
+    storage_report: Option<storage::Report>,
+    storage_pending: bool,
+    /// The Settings visit (`storage_visit`) the last count or cleanup started in: a count that
+    /// failed is tried again on the next visit, not on every frame of this one.
+    storage_tried: u64,
+    /// The cleanups lowered cache limits asked for and those that ran: one still owed (a count
+    /// was running, the build lock was busy, a newer limit came) runs before the next count.
+    storage_trims: crate::glass_storage::Trims,
+    /// The running storage work is such a cleanup, settling the requests up to this generation.
+    storage_trimming: Option<u64>,
+    /// A Clear the player still has to confirm: `Some(None)` is Clear all.
+    storage_confirm: Option<Option<storage::Category>>,
+    storage_error: Option<String>,
+    /// Turn off for native mods was pressed once: how many switched-on native mods it would
+    /// switch off, and in how many instances, counted then (`glass_storage.rs`).
+    storage_revoke: Option<(usize, usize)>,
+    /// Storage is counting native mods for Turn off: the count of this Settings visit.
+    storage_counting: Option<u64>,
+    /// Each page switch: a count from an earlier visit is dropped when it arrives.
+    storage_visit: u64,
+    /// Why Turn off didn't finish, shown at the Native mods row.
+    storage_revoke_error: Option<String>,
+    /// The native update whose mods change with it: builds of its instance on its base use them.
+    native_along: Option<native_build::Along>,
     disk_for: Vec<String>,
+    /// What the installed versions take together, a file they share counted once.
+    disk_total: u64,
     install_error: Option<(String, String)>,
     /// Import a game build (`build_import`, on the Versions page): whether one is being copied in,
     /// and why the last one failed.
     importing_build: bool,
     import_error: Option<String>,
+    /// A picked or dropped build waiting for the player to trust it (`build_import_consent`).
+    pending_build_import: Option<PendingBuildImport>,
+    /// A finished "Build and play" waiting for the unsigned-build consent dialog to close.
+    deferred_play_after_build: Option<(String, String)>,
+    /// Routing for the build import that is waiting for consent or running.
+    active_build_import_route: Option<BuildImportRoute>,
+    /// The page where a dropped build import started, so its progress and result stay there.
+    build_import_origin: Option<Page>,
+    build_import_dropped: bool,
+    /// The unsigned-build question owns focus while it is visible.
+    build_import_focus: FocusHandle,
+    build_import_cancel_focus: FocusHandle,
+    build_import_trust_focus: FocusHandle,
+    /// Instances held back from a newer build their mods don't load on (`held_update_dialog`).
+    held: held_update_dialog::Held,
     /// Native mods (`native_mods`, on the Mods page): the build's step while it runs, why it
     /// failed, and the warning before a build while it is open, with the mods it names.
     native_step: Option<String>,
-    /// When the running native build started, and the whole seconds last drawn (the status shows
-    /// the time it has taken).
-    native_started: Option<(Instant, u64)>,
-    /// How the last native build ended ("Built in 42 s (fast, incremental)", or "Up to date").
+    /// The player pressed Stop on the build under way: the card says it is stopping, and its
+    /// Stop buttons wait, until the build ends (#19300).
+    native_stopping: bool,
+    /// A build waiting for its base version's preparation, or for an install of it, kept as it
+    /// was started (#18659).
+    native_prepare_first: Option<native_build::Pending>,
+    /// Where the build under way is, for the card's stages and bar.
+    native_progress: Option<native_mods::Progress>,
+    /// The first build's one-time download (the compiler), in bytes; `None` once it is there.
+    first_build: Option<u64>,
+    /// Play was pressed while this instance's native mods needed a build (Build and play): the
+    /// game starts once the build worked, if it is still the instance selected.
+    play_after_build: Option<String>,
+    /// How the last native build ended ("Your mods are built", or "Up to date").
     native_done: Option<String>,
     native_error: Option<String>,
-    native_confirm: Option<Result<Vec<native_mods::Bundle>, String>>,
+    /// The mods that stopped the last build (`native_mods::Failed::Mods`): their rows say Failed,
+    /// the others keep their own state.
+    native_failed_mods: Vec<String>,
+    /// The unreadable mods a build was refused for, with their files: the card removes them.
+    native_unreadable: Vec<(String, std::path::PathBuf)>,
+    /// Mods the last build would have switched off that worlds were saved with: the choice
+    /// between staying and backing those worlds up first, shown with `native_error`.
+    native_worlds: Option<native_mods::AtStake>,
+    pending_consent: Option<PendingConsent>,
+    /// Why the last Allow or Cancel failed, shown inside the dialog that the page is behind.
+    consent_error: Option<String>,
     /// The instance (id) the build under way, or the last one's error, is for.
     native_for: Option<String>,
-    /// The newer Horizon the open warning's build moves to (Update), else None: a build stays
-    /// on the Horizon the instance plays.
-    native_update: Option<String>,
-    /// The build waiting for the trust warning builds every mod on its Horizon's own commit,
-    /// pinned or not (`native_mods::build`'s `on_base`): Rebuild on Horizon's.
-    native_on_base: bool,
+    /// The last build asked for (its instance id, its base when one was given or resolved,
+    /// and its back-up choice): Install for missing build tools resumes that build, not
+    /// the instance and version now selected.
+    native_failed_request: Option<(String, Option<String>, native_mods::BackUp)>,
+    /// The build-tools installation under way (`install_tools_button`): the build it resumes
+    /// when it ends. A build started meanwhile clears it, so its end then applies nothing
+    /// over that build.
+    native_tools_install: Option<(String, Option<String>, native_mods::BackUp)>,
+    /// The native mods the build under way (or the last one) was given (`native_build.rs`).
+    native_built_mods: Vec<String>,
+    /// Where truncating texts were laid out, for their full-text hover labels (`glass_ui::cut`).
+    rooms: glass_ui::Rooms,
     /// What each installed native build was made from, by version. A build's version names its
     /// contents, so an entry never goes stale.
     native_builds:
         std::cell::RefCell<std::collections::HashMap<String, Option<native_status::Build>>>,
-    /// The mods of a build made for other Horizon versions (`native_mods::MISMATCH`): the build
-    /// waits for "Build anyway".
-    native_mismatch: Option<String>,
     /// The top bar's Build log panel (`native_log_page.rs`).
     native_log: native_log_page::NativeLog,
     confirm_remove: Option<String>,
     /// The releases whose patch notes the Versions page shows open.
     notes_open: std::collections::HashSet<String>,
-    picker_open: bool,
+    /// Release notes parsed from `releases`, for the patch log and Patch notes.
+    notes: notes_cache::NotesCache,
+    /// Versions cards whose "Technical details" are open.
+    technical_open: std::collections::HashSet<String>,
+    picker: glass_home::PickerState,
     /// Settings' any-colour swatch shows the hue strip (the glass look).
     accent_strip: bool,
     /// Settings' Glass and Blur sliders (the glass look).
@@ -309,15 +478,19 @@ struct Launcher {
     account_menu: bool,
     /// The glass sidebar's ⋮ menu (`frame.rs`).
     row_menu: frame::RowMenu,
+    /// The rail's hover: whether the pointer is on it, and since when (it eases open and shut).
+    rail: frame::Rail,
+    /// The instance sheet's open section (`glass_sheet.rs`).
+    sheet_tab: glass_sheet::SheetTab,
     /// The glass look's colours for the player's accent (`horizon_theme::glass`).
     look: horizon_theme::glass::Glass,
     /// Where the mouse went down to close a menu by pressing outside it, so that the
     /// same press, ending on the menu's own button, doesn't open it again.
     menu_closed_at: Option<Point<Pixels>>,
-    /// Settings > Account's skin panel for an offline name (`skin_page.rs`).
-    skin: Option<skin_page::SkinPanel>,
     /// The Wardrobe page's account and outfit (`wardrobe_page.rs`).
     wardrobe: Option<wardrobe_page::Wardrobe>,
+    /// The Wardrobes of players who were selected before, kept for their late replies.
+    wardrobes_aside: Vec<wardrobe_page::Wardrobe>,
     /// Name tag styles' marks; they outlive the account's `wardrobe`.
     wardrobe_marks: wardrobe_page::Marks,
     /// Ask the service again on the next draw of the Wardrobe (set by each visit).
@@ -336,23 +509,39 @@ struct Launcher {
     background_error: Option<String>,
     /// Settings' data relocation confirmation and the worker's last result.
     location_target: Option<std::path::PathBuf>,
+    /// A linked data target discovered at startup, reused while the Settings page redraws.
+    location_real_target: Option<std::path::PathBuf>,
     location_error: Option<String>,
     location_note: Option<String>,
     settings: Settings,
+    settings_baseline: Settings,
     /// The last failed settings write, kept across page changes until a save succeeds.
     settings_save_error: Option<String>,
     /// The Discord, sponsor and website links: built in until links.json on main has been read.
     links: backend::Links,
     preparing: bool,
     prepare_log: VecDeque<String>,
+    /// Lines received from the game and the preparer since the launcher started: it only grows,
+    /// so it moves when a line arrives even while `prepare_log` is full and its length stays.
+    log_revision: u64,
     prepare_error: Option<String>,
+    /// What `prepare_error`'s notice offers, when something can be done about it.
+    prepare_fix: Option<PrepareFix>,
     client: Option<Running>,
     client_error: Option<String>,
     /// When the running client started, to tell its crash report from older ones.
     client_started: Option<std::time::SystemTime>,
     /// The folder the running game keeps its settings in: the game home, or a modpack's.
     client_home: Option<std::path::PathBuf>,
+    /// The Horizon version the last game was started as, for the record of a graphics API
+    /// switched after its start crash (`backend::api_fallback`).
+    client_build: Option<String>,
+    /// A game folder's graphics API notice, read once (`Self::api_notice`); emptied when a game
+    /// ends or the player answers.
+    api_notice: std::cell::RefCell<Option<ApiNoticeOf>>,
     crash: Option<Crash>,
+    /// The player pressed Stop for the running game, so its killed exit does not auto-open logs.
+    client_stop_pressed: bool,
     /// The Servers page (`servers_page.rs`).
     servers: servers_page::Servers,
     /// Its Friends over the internet panel (`internet.rs`).
@@ -360,19 +549,28 @@ struct Launcher {
     /// The window's own focus, so Tab reaches the controls when nothing else has the keyboard.
     /// The palette (⌘K), while open (`glass_palette`).
     palette: Option<glass_palette::Palette>,
+    /// The palette just closed, drawn on while it eases out.
+    palette_leaving: Option<glass_palette::Palette>,
     /// The toast last drawn (`glass_toast`), by its number.
     toast_seen: Option<u64>,
     root_focus: FocusHandle,
     /// Microsoft accounts (accounts.json), the sign-in under way and what it last showed.
     accounts: Accounts,
+    #[cfg(target_os = "linux")]
+    storage_note: Option<(String, Option<String>)>,
     auth_status: HashMap<String, account::session::Status>,
     auth_progress: HashMap<String, account::session::Phase>,
     profile_heads: profile_heads::Heads,
     /// When page switches last checked every account's sign-in.
     auth_checked: Option<Instant>,
     sign_in_target: Option<account::Account>,
+    /// Why the restart the failed sign-in needs didn't happen.
+    sign_in_restart_failed: Option<String>,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
+    /// An ownership recheck Play asked for while another account job for its account was
+    /// running: run when that job ends, so the check is not lost ([`Launcher::recheck_ownership`]).
+    pending_recheck: Option<String>,
     sign_in: Option<SignIn>,
     sign_in_state: Option<SignInState>,
     /// What to say when the keychain doesn't keep sign-ins ([`account::no_keychain`]).
@@ -382,15 +580,20 @@ struct Launcher {
     owner: Option<bool>,
     /// Play was refused (or Home's Sign in pressed): the owner gate's screen is open.
     owner_screen_open: bool,
-    /// Clicks on the sidebar's launcher version, and whether they revealed the developer options
-    /// (`dev_options`) for this run.
-    dev_clicks: u8,
-    dev_options: bool,
     /// The game is waiting for its session (a token renewal), or a Java instance for its files
     /// and Java (`start_java`), before it starts.
     starting_client: Option<String>,
+    /// The instance that start is for, whatever is selected by the time it ends.
+    starting_instance: Option<String>,
+    /// The Stop of the start under way while it may run its instance's pre-launch command
+    /// (Windows runs it before the game): kept until the start's result is handled.
+    pre_launch_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Play was pressed on a version not prepared yet: it starts once this preparation ends well.
-    play_when_prepared: Option<String>,
+    play_when_prepared: Option<(String, String)>,
+    /// The version the launcher prepared again on its own after the game refused its resources.
+    /// Another such crash of it shows the crash notice with "Prepare again" instead, so a
+    /// preparation that can't help never loops.
+    auto_prepared: Option<String>,
     /// Join a friend: the code typed on the Play page, and the one the game
     /// starting now joins.
     friend_code: line_edit::LineEdit,
@@ -417,6 +620,10 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    cert_input: line_edit::LineEdit,
+    cert_focused: bool,
+    cert_error: Option<String>,
+    cert_focus: FocusHandle,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).
@@ -434,10 +641,14 @@ struct Launcher {
     perf: perf::Perf,
     install_started: Option<Instant>,
     prepare_started: Option<Instant>,
+    /// The version the preparation under way is for: its end checks that one is ready.
+    prepare_job: Option<backend::prepare_job::Preparation>,
     /// The download under way as first seen (when, files done), for the time left.
     download_seen: Option<(Instant, usize)>,
     /// The tab open under Home's hero (`home_tabs.rs`).
     home_tab: home_tabs::HomeTab,
+    /// The open Mods project was reached from Home's Installed mods tab.
+    mods_back_home: bool,
     /// Home's Play or folder menu, while open (glass look).
     home_menu: glass_home::HomeMenu,
     /// Whether the pointer is over Home's folder button, which then shows its ⋯.
@@ -450,13 +661,23 @@ struct Launcher {
     /// The size of Home's tab strip, measured as it is laid out: the glass panel's plate cuts
     /// its corner around it.
     home_strip: std::rc::Rc<std::cell::Cell<Option<gpui::Size<Pixels>>>>,
-    /// When the running game was first seen running, for Home's "Playing for…".
-    client_since: Option<Instant>,
     /// The selected instance's mods, for Home's Mods tab (`instance_mods.rs`).
     instance_mods: instance_mods::InstanceMods,
+    /// Debug-build previews of the native mod states (`glass_mod_states.rs`).
+    mod_preview: glass_mod_states::Preview,
     /// Modrinth projects' icon URLs (`instance_mods.rs`).
     project_icons: instance_mods::ProjectIcons,
     play_pressed: Option<Instant>,
+    /// When the game's process was spawned, until its first frame (`launcher.play.spawn_to_frame_ms`).
+    play_spawned: Option<Instant>,
+    /// A Play stopped the registry update: it runs again once the game exits.
+    registry_after_exit: bool,
+    /// The wall clock at the last message drain: a jump says the computer slept.
+    drained_at: std::time::SystemTime,
+    /// The last check whether a token is due for its renewal ahead of time.
+    renew_checked: Option<Instant>,
+    /// The step the start in progress said last (`play_step`).
+    play_step: play_step::PlayStep,
     /// `horizon-launcher benchmark` started this window to measure it.
     bench: Option<perf::Bench>,
     /// The Modpacks page: the imported packs (read when the page first opens), the one shown,
@@ -465,6 +686,8 @@ struct Launcher {
     /// Modpacks installed from Horizon's registry, each its own profile.
     registry_packs: Vec<horizon_launcher::browser::horizon::pack::Installed>,
     packs_loaded: Option<Instant>,
+    /// The imported packs' read on a thread, and whether it may still apply (`load_packs`).
+    packs_reading: modpacks_page::PackReads,
     pack_open: Option<String>,
     pack_filter: Option<horizon_port_pack::report::Status>,
     pack_busy: bool,
@@ -476,6 +699,10 @@ struct Launcher {
     found_scanning: bool,
     /// The game starting now plays this pack's profile (its work folder).
     starting_pack: Option<std::path::PathBuf>,
+    /// The folder of the instance a start is preparing, while `starting_client` is set.
+    starting_work: Option<std::path::PathBuf>,
+    /// The pack folder a Port step is rebuilding now.
+    porting: Option<std::path::PathBuf>,
     /// The Mods page: the browser's search, installs and updates (`mods_page.rs`).
     mods: mods_page::Mods,
     github: github_mods_page::Github,
@@ -489,6 +716,13 @@ struct Launcher {
     /// Pictures from disk made at their drawn size (`picture_cache`).
     pictures: picture_cache::Pictures,
     game_packs: packs_page::Packs,
+    /// The games' answers about their shader API seen so far (`game_shader_api::answers`).
+    shader_answers: u64,
+    /// `native_status::answers` when last drawn: native mod files a worker found changed.
+    native_answers: u64,
+    /// Whether the sign-ins were read again after the keychain answered late
+    /// ([`Self::read_after_late_keychain`]).
+    late_keychain_read: bool,
     world_packs: datapacks_page::WorldPacks,
     export: Option<export_page::ExportPanel>,
     launch: Option<launch_page::LaunchPanel>,
@@ -500,17 +734,19 @@ struct Launcher {
     aside: while_playing::Aside,
     /// The selected instance's desktop shortcut (`shortcut_page.rs`).
     shortcuts: shortcut_page::Shortcuts,
-    /// The name the game made up for an offline player (`horizon-player.txt`), for the top bar.
-    offline_name: Option<String>,
     /// The player's servers, for the sidebar until the Servers page has read them.
     side_servers: Vec<horizon_launcher::servers::Entry>,
     /// The pixel art made for this window (`art.rs`), and pictures downloaded by URL.
-    sky: sky::Sky,
+    sky: gpui::Entity<sky::SkyView>,
     /// The pixel sunset of the new design (dark appearance): its own view, so a frame of it
     /// alone redraws nothing else.
     scene: gpui::Entity<scene::Scene>,
-    /// When the sky next asks for a frame, and the timer that will draw it.
-    sky_wake: Option<(Instant, gpui::Task<()>)>,
+    /// Hypr Neon's rain over its black night (`rain.rs`).
+    rain: gpui::Entity<rain::Rain>,
+    /// What is behind the launcher, drawn as its sibling (`window_root.rs`).
+    backdrop: gpui::Entity<window_root::Backdrop>,
+    /// What the views behind the launcher were last handed.
+    pushed: Option<launcher_render::Pushed>,
     /// The window's scale, as of its last frame, for art drawn outside `render`'s reach.
     scale: f32,
 }
@@ -584,7 +820,8 @@ impl Launcher {
         // `window.appearance()`, so both draw the same look.
         titlebar::apply_appearance(window, settings.appearance);
         let mut this = Self {
-            theme: crate::theme::from_settings(&settings, window.appearance()),
+            theme: Theme::for_appearance(settings.appearance, settings.accent, window.appearance())
+                .with_glass(settings.glass_tint(), settings.glass_blur()),
             page: Page::from_env(),
             switches: 0,
             content_scroll: Scrollbar::default(),
@@ -607,7 +844,6 @@ impl Launcher {
             // The installer the last Update started could not put the new launcher in place.
             self_update: horizon_launcher::update_handoff::take_failure()
                 .map_or(SelfUpdate::Idle, |e| SelfUpdate::Stuck(Some(e))),
-            self_update_hidden: false,
             update_install: None,
             instance_install: None,
             install_next: None,
@@ -633,7 +869,6 @@ impl Launcher {
             native_mismatch: None,
             native_log: Default::default(),
             confirm_remove: None,
-            notes_open: Default::default(),
             picker_open: false,
             accent_strip: false,
             look_sliders: Default::default(),
@@ -648,7 +883,6 @@ impl Launcher {
             wardrobe: None,
             wardrobe_marks: Default::default(),
             wardrobe_reload: false,
-            shop: Default::default(),
             shop_status: None,
             shop_kept: None,
             // The first draw takes the launcher theme from Settings.
@@ -703,8 +937,6 @@ impl Launcher {
             friend_code: line_edit::LineEdit::new(String::new(), 256, 32),
             friend_focused: false,
             window_width: 0.,
-            window_long_side: 0.,
-            scale_factor: 1.,
             friend_focus: cx.focus_handle(),
             joining: None,
             quick_play: None,
@@ -741,8 +973,6 @@ impl Launcher {
             pack_busy: false,
             pack_log: VecDeque::new(),
             pack_error: None,
-            found_packs: Vec::new(),
-            found_scanning: false,
             starting_pack: None,
             mods: mods_page::Mods::new(cx),
             github: github_mods_page::Github::new(cx),
@@ -751,7 +981,6 @@ impl Launcher {
             multiplayer: multiplayer_page::Multiplayer::default(),
             screenshots: screenshots_page::Screenshots::default(),
             shot_blur: Default::default(),
-            pictures: Default::default(),
             game_packs: packs_page::Packs::default(),
             world_packs: datapacks_page::WorldPacks::default(),
             export: None,
@@ -793,7 +1022,6 @@ impl Launcher {
         this.load_profile_heads();
         this.load_auth_statuses(true);
         this.fetch_startup_releases();
-        this.mods_auto_update();
         this.fetch_links();
         this.watch_shop(cx);
         if home::getting_ready_preview() {
@@ -816,10 +1044,7 @@ impl Launcher {
             this.open_instance_dialog(this.selected_instance().cloned());
         }
         if cfg!(debug_assertions)
-            && matches!(
-                std::env::var("HORIZON_LAUNCHER_PAGE").as_deref(),
-                Ok("wardrobe" | "shop")
-            )
+            && std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("wardrobe")
         {
             this.wardrobe_preview();
         }
@@ -892,7 +1117,7 @@ impl Launcher {
             self.load_auth_statuses(false);
         }
         self.load_profile_heads();
-        self.wardrobe_reload |= matches!(page, Page::Wardrobe | Page::Shop);
+        self.wardrobe_reload |= page == Page::Wardrobe;
         if page != self.page {
             self.page = page;
             self.switches += 1;
@@ -915,27 +1140,6 @@ impl Launcher {
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Updates(backend::check_updates().map(Box::new)));
         });
-    }
-
-    /// Recovery text shared by both sidebar styles and Settings.
-    fn launcher_update_help(&self, error: Option<&str>) -> String {
-        if let Some(error) = error {
-            return trf("the update failed: {error}", &[("error", error)]);
-        }
-        if backend::package_managed_launcher() {
-            return tr("Update this launcher with your package manager.").to_string();
-        }
-        let folder = dirs::download_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| std::path::PathBuf::from(tr("Downloads")));
-        trf(
-            "Close this launcher, move it to {folder}, and open it there to enable updates.",
-            &[("folder", &folder.display().to_string())],
-        )
-    }
-
-    fn launcher_download_available(&self) -> bool {
-        !backend::package_managed_launcher()
     }
 
     fn update_launcher(&mut self, release: Release) {
@@ -1058,10 +1262,6 @@ impl Launcher {
         let profile = native_mods::Profile::chosen(&self.settings);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let swapped = horizon_launcher::browser::horizon::fit_versions(&instance);
-            for line in &swapped {
-                let _ = tx.send(Msg::NativeProgress(line.clone()));
-            }
             let result = native_mods::build(
                 &base,
                 &folder,
@@ -1073,13 +1273,6 @@ impl Launcher {
                     let _ = tx.send(Msg::NativeProgress(step.label()));
                 },
             );
-            // The build's last line is what the player reads: it says which versions were swapped.
-            if result.is_ok() && !swapped.is_empty() {
-                let _ = tx.send(Msg::NativeProgress(swapped.join(
-                    "
-",
-                )));
-            }
             let _ = tx.send(Msg::Native(result));
         });
     }
@@ -1116,7 +1309,7 @@ impl Launcher {
         match self.bench.as_mut().map(|b| b.tick(&self.perf)) {
             Some(perf::Step::Go(page)) => {
                 let pages: Vec<Page> = (Page::ALL.iter().map(|p| p.0))
-                    .filter(|p| !matches!(p, Page::Wardrobe | Page::Shop) || self.wardrobe_shown())
+                    .filter(|p| *p != Page::Wardrobe || self.wardrobe_shown())
                     .collect();
                 self.go(pages[page % pages.len()]);
                 changed = true;
@@ -1213,10 +1406,10 @@ impl Launcher {
                             self.step_aside(cx);
                         }
                         Err(e) => {
-                            if e == account::NoOwner::default().to_string() {
+                            if e == account::NoOwner.to_string() {
                                 self.owner = Some(false);
                                 self.owner_screen_open = true;
-                                self.client_error = Some(account::NoOwner::default().in_window());
+                                self.client_error = Some(account::NoOwner::in_window());
                             } else {
                                 self.client_error = Some(e);
                             }
@@ -1229,13 +1422,10 @@ impl Launcher {
                         let mut cmd = backend::client_command(&tag);
                         let account::GameSession { file, offline, env } = match session {
                             Ok(pass) => pass,
-                            Err(refused) => {
-                                // A keyring that didn't answer isn't a missing owner (#12179).
-                                if refused.keyring.is_none() {
-                                    self.owner = Some(false);
-                                    self.owner_screen_open = true;
-                                }
-                                self.client_error = Some(refused.in_window());
+                            Err(account::NoOwner) => {
+                                self.owner = Some(false);
+                                self.owner_screen_open = true;
+                                self.client_error = Some(account::NoOwner::in_window());
                                 self.starting_pack = None;
                                 self.joining = None;
                                 self.quick_play = None;
@@ -1343,13 +1533,6 @@ impl Launcher {
                     }
                     match result {
                         Ok(()) => {
-                            if as_update.is_some()
-                                && horizon_launcher::nightly::date_of(&tag).is_some()
-                            {
-                                if let Err(e) = backend::mark_auto_installed(&tag) {
-                                    eprintln!("Could not mark updated Nightly {tag}: {e}");
-                                }
-                            }
                             if self.updates.horizon.as_ref().is_some_and(|r| r.tag == tag) {
                                 self.updates.horizon = None;
                             }
@@ -1429,11 +1612,8 @@ impl Launcher {
                     }) {
                         Err(Ok(list)) => self.native_mismatch = Some(list),
                         Err(Err(e)) => self.native_error = Some(e),
-                        // Play waited for this build (`Mods::rebuild`).
-                        Ok(_) if std::mem::take(&mut self.mods.play_after_build) => self.play(),
                         Ok(_) => {}
                     }
-                    self.mods.play_after_build = false;
                 }
                 Msg::LauncherProgress(p) => {
                     if let SelfUpdate::Downloading(_, f) = &mut self.self_update {
@@ -1460,10 +1640,6 @@ impl Launcher {
                     }
                 }
                 Msg::PackDone(result) => self.pack_done(result),
-                Msg::FoundPacks(found) => {
-                    self.found_scanning = false;
-                    self.found_packs = found;
-                }
                 // Old versions log their session; it never reaches the window.
                 Msg::Line(_, line) if line.contains("Session ID is") => {}
                 Msg::Line(job, line) => {
@@ -1483,15 +1659,13 @@ impl Launcher {
                     }
                 }
                 Msg::Exit(job, result) => {
-                    // A preparation (or a build) ended: the disk may have changed under the pages.
-                    backend::forget_prepared();
                     let error = result.err();
                     match job {
                         Job::Prepare => {
                             self.preparing = false;
                             // Play pressed before the version was prepared plays now.
                             if let Some(tag) = self.play_when_prepared.take() {
-                                if error.is_none() && backend::check_prepared(&tag) {
+                                if error.is_none() && backend::is_prepared(&tag) {
                                     self.starting_pack = None;
                                     self.start_client(tag);
                                 }
@@ -1540,18 +1714,14 @@ impl Launcher {
                                 .client_started
                                 .take()
                                 .and_then(|since| backend::crash_report_since(&home, since));
-                            let switched = if error.is_some() && report.is_none() {
-                                self.switched_from_vulkan()
-                            } else {
-                                None
-                            };
-                            if let Some(api) = switched {
-                                self.client_error = Some(trf(
+                            if error.is_some() && report.is_none() && self.switched_to_dx12() {
+                                self.client_error = Some(
                                     "Horizon's Vulkan renderer crashed while starting on this \
-                                     graphics card, so the game now uses {api}. Press Play to \
-                                     start it again. Video Settings > Graphics API switches back.",
-                                    &[("api", api)],
-                                ));
+                                     graphics card, so the game now uses DirectX 12. Press Play \
+                                     to start it again. Video Settings > Graphics API switches \
+                                     back."
+                                        .into(),
+                                );
                             } else if error.is_some() || report.is_some() {
                                 let summary = report
                                     .as_ref()
@@ -1612,13 +1782,11 @@ impl Launcher {
     }
 
     /// After a crash with no report: when the game's output ends while its Vulkan renderer
-    /// started, a native crash in the graphics driver (#746), switches the game to
-    /// `backend::vulkan_crash_fallback` (DirectX 12 on Windows, OpenGL on Linux; only where the
-    /// player left the graphics API on Auto). The API's label when it did.
-    fn switched_from_vulkan(&self) -> Option<&'static str> {
-        let (api, label) = backend::vulkan_crash_fallback(std::env::consts::OS)?;
-        if !backend::vulkan_start_crashed(&self.prepare_log) {
-            return None;
+    /// started, a native crash in the graphics driver (#746), switches the game to DirectX 12
+    /// (Windows only; only where the player left the graphics API on Auto). True when it did.
+    fn switched_to_dx12(&self) -> bool {
+        if !cfg!(windows) || !backend::vulkan_start_crashed(&self.prepare_log) {
+            return false;
         }
         // The GPU is the same for every profile: the game home's setting and the crashed run's.
         let home = backend::game_home();
@@ -1626,12 +1794,12 @@ impl Launcher {
         homes.extend(self.client_home.clone().filter(|h| *h != home));
         let mut switched = false;
         for home in homes {
-            match backend::switch_from_auto(&home, api) {
+            match backend::switch_to_dx12(&home) {
                 Ok(changed) => switched |= changed,
-                Err(e) => eprintln!("Horizon launcher: could not switch to {label}: {e}"),
+                Err(e) => eprintln!("Horizon launcher: could not switch to DirectX 12: {e}"),
             }
         }
-        switched.then_some(label)
+        switched
     }
 
     /// The version Play starts: the selected instance's own, else the launcher's.
@@ -1830,20 +1998,6 @@ impl Launcher {
         if !self.can_start(&tag) {
             return;
         }
-        // Native mods the start's automatic update moved on: the game they are built into is
-        // built again first (the Mods page's Build), then plays.
-        let rebuild = self
-            .selected_instance()
-            .map(|i| i.id.clone())
-            .filter(|id| self.mods.rebuild.contains(id));
-        if let Some(id) = rebuild.filter(|_| self.native_step.is_none()) {
-            self.mods.rebuild.retain(|r| *r != id);
-            if native_mods::is_native(&tag) {
-                self.mods.play_after_build = true;
-                self.build_native(false);
-                return;
-            }
-        }
         self.starting_pack = None;
         self.start_client(tag);
     }
@@ -1911,31 +2065,9 @@ impl Launcher {
         self.play_pressed = Some(Instant::now());
         let tx = self.tx.clone();
         let offline_without_owner = self.settings.dev_offline;
-        // Registry mods update before the game reads them (`horizon::auto`); native mods only
-        // at start, where a build can follow.
-        let auto = self
-            .selected_instance()
-            .filter(|_| self.settings.auto_updates_mods() && self.starting_pack.is_none())
-            .map(|i| mods_page::AutoTarget {
-                instance: i.clone(),
-                level: Some(backend::mod_api_level(&tag)),
-                natives: false,
-            });
-        let mods_tx = self.mods.tx.clone();
         std::thread::spawn(move || {
-            // One line per step: a terminal run shows where Play stops (#12179).
-            backend::play_step("checking the game's assets");
             backend::complete_assets(&tag);
-            if let Some(auto) = auto {
-                backend::play_step("updating registry mods");
-                let (lines, _) = mods_page::auto_update(&[auto]);
-                if !lines.is_empty() {
-                    let _ = mods_tx.send(mods_page::Event::AutoUpdated(lines, Vec::new()));
-                }
-            }
-            backend::play_step("reading the sign-in");
             let session = account::session_for_game(&backend::game_home(), offline_without_owner);
-            backend::play_step("starting the game");
             let _ = tx.send(Msg::Session(session));
         });
     }
@@ -2037,7 +2169,6 @@ impl Launcher {
 
     fn begin_sign_in(&mut self, target: Option<account::Account>) {
         self.cancel_sign_in();
-        // The code page offers a private window: find the default browser meanwhile.
         self.sign_in = Some(match &target {
             Some(account) => SignIn::start_for(account.clone()),
             None => SignIn::start(),
@@ -2723,25 +2854,6 @@ fn slot_row(
         .children(right)
 }
 
-/// Microsoft account actions go below the profile in the fixed-width glass card.
-fn account_row(
-    slot: Option<Div>,
-    name: impl IntoElement,
-    detail: Option<AnyElement>,
-    actions: Div,
-    t: &Theme,
-) -> Div {
-    if glass_ui::flat() {
-        return div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(slot_row(slot, name, detail, None, t))
-            .child(actions.flex_wrap().px(px(16.)).pb(px(12.)));
-    }
-    slot_row(slot, name, detail, Some(actions.into_any_element()), t)
-}
-
 /// A plate that stands apart from the page: notices, the console, the agents note.
 fn plate(t: &Theme) -> Div {
     blocks::panel(t)
@@ -3121,8 +3233,11 @@ impl Launcher {
                         )),
                 )
             }
-            SelfUpdate::Stuck(error) if !self.self_update_hidden => {
-                let why = self.launcher_update_help(error.as_deref());
+            SelfUpdate::Stuck(error) => {
+                let why = match error {
+                    Some(e) => trf("the update failed: {error}", &[("error", e)]),
+                    None => tr("This copy of the launcher can't replace itself. Download it again once; it updates itself after that.").to_string(),
+                };
                 let url = backend::download_page(&self.links.website);
                 foot = foot.child(
                     update(tr("A new version is available").to_string())
@@ -3132,29 +3247,10 @@ impl Launcher {
                                 .child(why),
                         )
                         .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .when(self.launcher_download_available(), |actions| {
-                                    actions.child(
-                                        button(
-                                            "download-launcher",
-                                            "Download again",
-                                            Kind::Primary,
-                                            &t,
-                                        )
-                                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                                    )
-                                })
-                                .child(
-                                    button("dismiss-launcher-update", "Dismiss", Kind::Ghost, &t)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.self_update_hidden = true;
-                                            cx.notify();
-                                        })),
-                                ),
+                            div().relative().flex().child(
+                                button("download-launcher", "Download again", Kind::Primary, &t)
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            ),
                         ),
                 )
             }
@@ -3361,7 +3457,9 @@ impl Launcher {
                                 .when(latest, |d| {
                                     d.child(caps(tr("auto-update")).flex_none().text_color(t.muted))
                                 })
-                                .when(selected, |d| d.child(div().size(px(6.)).bg(t.accent))),
+                                .when(selected, |d| {
+                                    d.child(div().size(px(6.)).rounded_full().bg(t.accent))
+                                }),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.pin_version((!latest).then(|| tag.clone()));
@@ -3702,24 +3800,19 @@ impl Launcher {
                         gpui::linear_color_stop(t.page.opacity(to), at),
                     ))
             };
-            // At the window's size (`picture_cache`): a chosen picture may be far bigger.
-            let side = picture_cache::Look::Fit(self.window_side());
-            let picture = self
-                .home_background()
-                .and_then(|path| self.picture(&path, side, cx))
-                .map(|image| {
-                    [
-                        gpui::img(image)
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover)
-                            .into_any_element(),
-                        veil(90., 0.82, 0., 0.62).into_any_element(),
-                        veil(180., 0., 0.75, 1.).into_any_element(),
-                    ]
-                });
+            let picture = self.home_background().map(|path| {
+                [
+                    gpui::img(path)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element(),
+                    veil(90., 0.82, 0., 0.62).into_any_element(),
+                    veil(180., 0., 0.75, 1.).into_any_element(),
+                ]
+            });
             div()
                 .relative()
                 .flex()
@@ -3875,7 +3968,14 @@ impl Launcher {
             .text_size(px(theme::UI.px))
             .line_height(px(21.))
             .text_color(t.ink)
-            .child(div().flex_none().mt(px(11.)).size(px(6.)).bg(t.danger))
+            .child(
+                div()
+                    .flex_none()
+                    .mt(px(11.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(t.danger),
+            )
             .child(body)
     }
 
@@ -3960,7 +4060,7 @@ impl Launcher {
             SelfUpdate::Stuck(None) => format!(
                 "{}  ·  {}",
                 backend::VERSION,
-                self.launcher_update_help(None)
+                tr("This copy of the launcher can't replace itself. Download it again once; it updates itself after that.")
             ),
             SelfUpdate::Failed(e) => format!(
                 "{}  ·  {}",
@@ -3994,7 +4094,7 @@ impl Launcher {
                     }))
                     .into_any_element(),
             ),
-            SelfUpdate::Stuck(_) if self.launcher_download_available() => {
+            SelfUpdate::Stuck(_) => {
                 let url = backend::download_page(&self.links.website);
                 Some(
                     button("download-settings", "Download again", Kind::Secondary, &t)
@@ -4002,9 +4102,9 @@ impl Launcher {
                         .into_any_element(),
                 )
             }
-            SelfUpdate::Downloading(..) | SelfUpdate::Stuck(_) => None,
+            SelfUpdate::Downloading(..) => None,
             _ => Some(
-                // The glass look's Updates tile has the mockup's filled button.
+                // The glass look's About tile has the mockup's filled button.
                 button(
                     "check",
                     "Check now",
@@ -4084,14 +4184,6 @@ impl Launcher {
                     .child(accounts)
                     .child(offline)
                     .child(group("Updates", "reload"))
-                    .child(index_row(n + 1, "Horizon", Some(plain(&horizon)), horizon_action, &t))
-                    .child(index_row(
-                        n + 1,
-                        tr("Launcher"),
-                        Some(plain(&launcher)),
-                        launcher_action,
-                        &t,
-                    ))
                     .child(index_row(
                         n + 1,
                         tr("Install new versions automatically"),
@@ -4123,7 +4215,6 @@ impl Launcher {
                         Some(appearance.into_any_element()),
                         &t,
                     ))
-                    .child(self.launcher_theme_row(cx))
                     .child(self.accent_row(cx))
                     .child(self.home_background_row(cx))
                     .child(self.language_row(cx))
@@ -4143,6 +4234,14 @@ impl Launcher {
                     .child(group("AI", "terminal"))
                     .child(self.no_ai_row(n + 6, cx))
                     .child(group("About", "info-box"))
+                    .child(index_row(n + 7, "Horizon", Some(plain(&horizon)), horizon_action, &t))
+                    .child(index_row(
+                        n + 8,
+                        tr("Launcher"),
+                        Some(plain(&launcher)),
+                        launcher_action,
+                        &t,
+                    ))
                     .child(self.location_row(n + 9, cx))
                     .child(index_row(
                         n + 10,
@@ -4397,7 +4496,7 @@ impl Launcher {
         )
     }
 
-    /// Settings' Proxy row: the proxy every download and sign-in goes through, kept in
+    /// Settings' Proxy row: the HTTP proxy every download and sign-in goes through, kept in
     /// `settings.json` and read back by `proxy.rs` on each request.
     fn proxy_row(&self, n: usize, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -4448,8 +4547,8 @@ impl Launcher {
             (false, Some(why)) => div().text_color(t.danger).child(why).into_any_element(),
             _ => div()
                 .child(tr(
-                    "Downloads, sign-ins and updates go through this proxy (http://host:port, \
-                     socks5://host:port). Empty means none: HTTPS_PROXY is used instead when the \
+                    "Downloads, sign-ins and updates go through this HTTP proxy \
+                     (http://host:port). Empty means none: HTTPS_PROXY is used instead when the \
                      launcher was started with one.",
                 ))
                 .into_any_element(),
@@ -4598,7 +4697,7 @@ impl Launcher {
                 }))
             });
             n += 1;
-            rows = rows.child(account_row(
+            rows = rows.child(slot_row(
                 Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
                 a.name.clone(),
                 Some(
@@ -4616,7 +4715,7 @@ impl Launcher {
                         })
                         .into_any_element(),
                 ),
-                actions,
+                Some(actions.into_any_element()),
                 &t,
             ));
         }
@@ -4649,22 +4748,7 @@ impl Launcher {
                         .font_family(theme::MONO)
                         .text_color(t.ink)
                         .child(code.user_code.clone()),
-                )
-                .when(!microsoft::has_private_window(), |col| {
-                    col.child(tr("Open this link in a private window to pick another account."))
-                })
-                .child({
-                    let uri = code.verification_uri.clone();
-                    div().flex().child(
-                        button(
-                            "sign-in-other",
-                            "Use a different Microsoft account",
-                            Kind::Ghost,
-                            &t,
-                        )
-                        .on_click(move |_, _, cx| microsoft::use_different_account(&uri, cx)),
-                    )
-                }),
+                ),
             Some(SignInState::Done(Ok(a))) => {
                 div().child(trf("Signed in as {name}.", &[("name", &a.name)]))
             }
@@ -4700,23 +4784,6 @@ impl Launcher {
             None
         } else if let Some(SignInState::Code(code)) = &self.sign_in_state {
             let (uri, user_code) = (code.verification_uri.clone(), code.user_code.clone());
-            let (private_uri, link_uri) = (uri.clone(), uri.clone());
-            // A private window picks the account; without one the link is for the player to carry over.
-            let private = if microsoft::has_private_window() {
-                button(
-                    "sign-in-private",
-                    "Open in private window",
-                    Kind::Secondary,
-                    &t,
-                )
-                .on_click(move |_, _, cx| microsoft::open_private(&private_uri, cx))
-            } else {
-                button("sign-in-copy-link", "Copy link", Kind::Secondary, &t).on_click(
-                    move |_, _, cx| {
-                        copy_to_clipboard(cx, gpui::ClipboardItem::new_string(link_uri.clone()))
-                    },
-                )
-            };
             Some(
                 div()
                     .flex()
@@ -4731,7 +4798,6 @@ impl Launcher {
                             },
                         ),
                     )
-                    .child(private)
                     .child(
                         button("sign-in-open", "Open link", Kind::Secondary, &t)
                             .on_click(move |_, _, cx| cx.open_url(&uri)),
@@ -5020,42 +5086,11 @@ impl Launcher {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_build(cx)))
                 .into_any_element()
         };
-        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
-            plate(&t)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.))
-                .p(px(24.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            text(theme::HEADING)
-                                .text_color(t.ink)
-                                .child(tr("Support the work below")),
-                        )
-                        .child(text(theme::UI).text_color(t.muted).child(tr(
-                            "Horizon is built in the open. Sponsors fund the next release.",
-                        ))),
-                )
-                .child(
-                    button("sponsor", "Sponsor on GitHub", Kind::Secondary, &t)
-                        .bg(t.plate)
-                        .on_click({
-                            let url = self.links.sponsor.clone();
-                            move |_: &ClickEvent, _, cx| cx.open_url(&url)
-                        }),
-                )
-        });
         let page = div()
             .flex()
             .flex_col()
             .gap(px(32.))
             .child(header)
-            .children(sponsor)
             .child(
                 div()
                     .flex()
@@ -5124,7 +5159,6 @@ impl Launcher {
             keep,
             |i| {
                 let release = releases[i].clone();
-                let notes = self.notes_section(&release, cx);
                 let tag = release.tag.clone();
                 let installed = self.installed.contains(&tag);
                 let selected = self.selected() == Some(&tag);
@@ -5266,9 +5300,131 @@ impl Launcher {
                                     .child(right),
                             ),
                     )
-                    .children(error.map(|e| notice(e, &t)))
-                    .child(notes);
+                    .children(error.map(|e| notice(e, &t)));
                 track_hover(row, id)
+            },
+        );
+        page.child(list)
+    }
+
+    fn notes_page(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        if t.glass {
+            return self.glass_notes(cx);
+        }
+        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
+            plate(&t)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .p(px(24.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            text(theme::HEADING)
+                                .text_color(t.ink)
+                                .child(tr("Support the work below")),
+                        )
+                        .child(text(theme::UI).text_color(t.muted).child(tr(
+                            "Horizon is built in the open. Sponsors fund the next release.",
+                        ))),
+                )
+                .child(
+                    button("sponsor", "Sponsor on GitHub", Kind::Secondary, &t)
+                        .bg(t.plate)
+                        .on_click({
+                            let url = self.links.sponsor.clone();
+                            move |_: &ClickEvent, _, cx| cx.open_url(&url)
+                        }),
+                )
+        });
+        let page = div()
+            .flex()
+            .flex_col()
+            .gap(px(32.))
+            .child(page_header(
+                "Patch notes",
+                "What changed in each release, newest first.",
+                &t,
+            ))
+            .children(sponsor);
+        let releases = match &self.releases {
+            Load::Loading => return page.child(centered(tr("Loading patch notes…"), &t)),
+            Load::Failed(e) => {
+                return page.child(
+                    centered(
+                        &trf("Couldn't load patch notes. {error}", &[("error", e)]),
+                        &t,
+                    )
+                    .child(
+                        button("retry-notes", "Try again", Kind::Secondary, &t).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.fetch_releases();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+                )
+            }
+            Load::Ready(r) => r,
+        };
+        let list = self.long_list.clone().column(
+            &self.content_scroll.handle,
+            releases.len(),
+            10.,
+            |_| false,
+            |i| {
+                let release = &releases[i];
+                let summary = release
+                    .name
+                    .split_once(": ")
+                    .map(|(_, rest)| rest.to_string())
+                    .unwrap_or_default();
+                div()
+                    .flex()
+                    .flex_col()
+                    .relative()
+                    .gap(px(16.))
+                    .p(px(20.))
+                    .bg(t.panel)
+                    .border_2()
+                    .border_color(t.outline)
+                    .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(version_tag(&release.tag).text_color(t.ink))
+                                    .when(!summary.is_empty(), |d| {
+                                        d.child(text(theme::UI).text_color(t.muted).child(summary))
+                                    }),
+                            )
+                            .child(caps(release.date.clone()).flex_none().text_color(t.muted)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(640.))
+                            .child(if release.body.trim().is_empty() {
+                                text(theme::UI)
+                                    .text_color(t.muted)
+                                    .child(tr("No notes for this release."))
+                                    .into_any_element()
+                            } else {
+                                markdown::render(&release.body, &t)
+                            }),
+                    )
             },
         );
         page.child(list)
@@ -5368,21 +5524,17 @@ impl Render for Launcher {
         self.proxy_focused = self.proxy_focus.is_focused(window);
         let size = window.viewport_size();
         self.window_width = f32::from(size.width);
-        self.window_long_side = f32::from(size.width).max(f32::from(size.height));
-        self.scale_factor = window.scale_factor();
         let content = match self.page {
             Page::Play => self.play_page(cx),
             Page::Versions => self.versions_page(cx),
             Page::Mods => self.mods_page(cx),
             Page::Servers => self.servers_page(cx),
             Page::Wardrobe => self.wardrobe_page(cx),
-            Page::Shop => self.shop_page(cx),
+            Page::Notes => self.notes_page(cx),
             Page::Settings => self.settings_page(cx),
         };
         self.sky.free_replaced(window);
-        self.pictures.free_retired(window);
         self.wardrobe_marks.free_replaced(window);
-        self.shop.free_replaced(window);
         // The new page fades in and rises a few pixels, as the website's tabs do (`hzl-pop`).
         let content = div()
             .relative()
@@ -5400,11 +5552,10 @@ impl Render for Launcher {
         if self.opening.is_none() && window.focused(cx).is_none() {
             window.focus(&self.root_focus, cx);
         }
-        // The glass look draws the new design's scene in the dark appearance; the light look and
-        // the blocky looks keep the baked sky. The sky is tiles that don't depend on the
-        // window's size, so a resize costs no rebake.
+        // Dark: the new design's scene; Light keeps the dawn sky until the design has a light
+        // look.
         glass::begin_build(window);
-        let sky = if t.glass && t.dark {
+        let sky = if t.dark {
             self.scene.clone().into_any_element()
         } else {
             let (sky, next) = self.sky.render(
@@ -5717,14 +5868,17 @@ impl Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop a start whose game isn't running yet and the servers
+/// this launcher started, send the telemetry, exit. A game that is running keeps running. Cmd+Q
+/// goes through here too.
 fn shut_down(cx: &mut App) {
-    servers_page::stop_on_quit();
+    play_step::stop_on_quit();
+    backend::prepare_job::stop_on_quit();
+    internet::stop_on_quit();
     telemetry::send_before_exit();
-    // A staged launcher update goes in once this process has exited.
-    horizon_launcher::update_handoff::on_quit();
-    cx.quit()
+    // A downloaded launcher update goes in once this process has exited; the game keeps running.
+    horizon_launcher::update_handoff::on_close();
+    internet::quit(cx)
 }
 
 /// The macOS shortcuts: Cmd+Q quits, Cmd+W closes the window.
@@ -5739,6 +5893,63 @@ fn key_bindings() -> Vec<KeyBinding> {
 #[cfg(not(target_os = "macos"))]
 fn key_bindings() -> Vec<KeyBinding> {
     Vec::new()
+}
+
+impl Launcher {
+    /// Refreshes `self.installed` from disk, refreshes the cached `research-lock.json`
+    /// Minecraft versions for installed builds, and enriches any loaded release entries
+    /// missing Minecraft metadata.
+    pub(crate) fn refresh_installed(&mut self) {
+        self.installed = backend::installed();
+        self.installed_minecraft = self
+            .installed
+            .iter()
+            .filter_map(|tag| {
+                horizon_launcher::version_groups::installed_minecraft(&backend::version_dir(tag))
+                    .map(|mc| (tag.clone(), mc))
+            })
+            .collect();
+        if let Load::Ready(list) = &mut self.releases {
+            for release in list.iter_mut().filter(|r| r.minecraft.is_none()) {
+                if let Some(mc) = self.installed_minecraft.get(&release.tag) {
+                    release.minecraft = Some(mc.clone());
+                }
+            }
+        }
+    }
+
+    /// The validated Minecraft version `tag` plays, from signed release metadata or the
+    /// cached `research-lock.json` of an installed build.
+    pub(crate) fn minecraft_of_tag(&self, tag: &str) -> Option<&str> {
+        let from_releases = match &self.releases {
+            Load::Ready(list) => horizon_launcher::version_groups::minecraft_of(list, tag),
+            _ => None,
+        };
+        from_releases.or_else(|| self.installed_minecraft.get(tag).map(String::as_str))
+    }
+
+    /// Whether a build in an earlier Minecraft group or `Other builds` must remain visible on
+    /// the Versions page even when the outdated-versions opt-in is off.
+    pub(crate) fn keep_version_row(&self, tag: &str) -> bool {
+        self.installed.iter().any(|t| t == tag)
+            || self.removing.iter().any(|t| t == tag)
+            || self.installing.as_ref().is_some_and(|(t, _)| t == tag)
+            || self.install_error.as_ref().is_some_and(|(t, _)| t == tag)
+            || self
+                .instances
+                .list
+                .iter()
+                .any(|i| i.java.is_none() && i.version.as_deref() == Some(tag))
+    }
+
+    /// Records an actionable version error and clears any explicit fold choice on that
+    /// version's Minecraft group so the error is immediately surfaced.
+    pub(crate) fn record_install_error(&mut self, tag: String, error: String) {
+        if let Some(mc) = self.minecraft_of_tag(&tag).map(str::to_owned) {
+            self.versions_open.remove(&mc);
+        }
+        self.install_error = Some((tag, error));
+    }
 }
 
 /// A data folder that did not open starts on Settings, where the message, Retry and
@@ -5756,7 +5967,7 @@ fn menus() -> Vec<Menu> {
     vec![
         Menu {
             name: "Horizon Launcher".into(),
-            items: vec![MenuItem::action("Quit Horizon Launcher", Quit)],
+            items: vec![MenuItem::action(tr("Quit Horizon Launcher"), Quit)],
             disabled: false,
         },
         Menu {
@@ -5766,6 +5977,8 @@ fn menus() -> Vec<Menu> {
         },
     ]
 }
+
+mod startup;
 
 fn main() {
     if let Err(error) = console::attach_for_cli() {
@@ -5798,24 +6011,12 @@ fn main() {
     // What the launcher downloads goes through the player's proxy, if they set one: the parts
     // that build their own agents (`horizon-port-pack`) are told before anything starts.
     horizon_launcher::proxy::announce(horizon_launcher::backend::Settings::load().proxy);
-    // The setup wizard and `horizon-launcher.exe uninstall` (what Control Panel runs) are windows,
-    // not CLI commands: asked of the CLI parser first, `uninstall` was refused as an unknown
-    // subcommand, with the error going to the console that Control Panel's start doesn't have.
-    #[cfg(windows)]
-    let setup_window = horizon_launcher::installer::window_mode();
-    #[cfg(not(windows))]
-    let setup_window: Option<horizon_launcher::setup_args::Mode> = None;
-    if setup_window.is_none() {
-        if let Some(code) = cli::run() {
-            std::process::exit(code);
-        }
+    if let Some(code) = cli::run() {
+        std::process::exit(code);
     }
-    // The GPU's texture limit, which caps the pictures made from disk (`picture_cache`).
-    horizon_launcher::pictures::probe_gpu_limit();
     gpui_platform::application()
         .with_assets(blocks::Assets)
-        // `move`: the closure owns `setup_window`; `run` wants it to outlive this frame.
-        .run(move |cx: &mut App| {
+        .run(|cx: &mut App| {
             cx.text_system()
                 .add_fonts(vec![
                     Cow::Borrowed(horizon_theme::fonts::GEIST_MONO),
@@ -5845,12 +6046,10 @@ fn main() {
             cx.set_menus(menus());
             // The setup exe (and `horizon-launcher.exe uninstall`) opens its own window instead.
             #[cfg(windows)]
-            if let Some(mode) = setup_window {
+            if let Some(mode) = horizon_launcher::installer::window_mode() {
                 setup_page::open(mode, cx);
                 return;
             }
-            #[cfg(not(windows))]
-            let _ = setup_window;
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             cx.open_window(
                 WindowOptions {
@@ -5937,15 +6136,41 @@ mod tests {
     fn a_second_version_can_be_removed_while_another_deletes() {
         let installed = ["v0.2.97".to_string(), "v0.2.76".to_string()];
         let removing = ["v0.2.97".to_string()];
-        assert!(super::removable(&installed, None, &removing, "v0.2.76"));
-        assert!(!super::removable(&installed, None, &removing, "v0.2.97"));
+        assert!(super::removable(
+            &installed,
+            None,
+            &removing,
+            &[],
+            "v0.2.76"
+        ));
+        assert!(!super::removable(
+            &installed,
+            None,
+            &removing,
+            &[],
+            "v0.2.97"
+        ));
         assert!(!super::removable(
             &installed,
             Some("v0.2.76"),
             &[],
+            &[],
             "v0.2.76"
         ));
-        assert!(!super::removable(&installed, None, &[], "v0.2.85"));
+        assert!(!super::removable(&installed, None, &[], &[], "v0.2.85"));
+    }
+
+    #[test]
+    fn a_version_an_instance_plays_cannot_be_removed() {
+        let installed = ["v0.2.97".to_string(), "v0.2.76".to_string()];
+        assert!(!super::removable(
+            &installed,
+            None,
+            &[],
+            &["Horizon"],
+            "v0.2.97"
+        ));
+        assert!(super::removable(&installed, None, &[], &[], "v0.2.97"));
     }
 
     #[test]
@@ -5971,16 +6196,54 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_survives_a_removal_or_moves_to_the_newest_left() {
-        let left = ["v0.2.49".to_string(), "v0.2.48".to_string()];
-        let pick =
-            |saved: Option<&str>| super::selection_after_removal(&left, saved.map(String::from));
-        assert_eq!(pick(Some("v0.2.48")).as_deref(), Some("v0.2.48"));
-        assert_eq!(pick(Some("v0.2.47")).as_deref(), Some("v0.2.49"));
-        assert_eq!(pick(None).as_deref(), Some("v0.2.49"));
+    fn right_clicking_another_row_moves_the_open_menu_there() {
+        use gpui::{point, px};
+        // Horizon's menu was open; this press lands on Other's row, so the menu's
+        // mouse-down-out already closed Horizon's and recorded its owner there.
+        let at_other = point(px(10.), px(60.));
         assert_eq!(
-            super::selection_after_removal(&[], Some("v0.2.47".into())),
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_other, "Horizon".to_string())),
+                Some(at_other),
+                "Other",
+            ),
+            Some(("Other".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn right_clicking_the_row_whose_menu_just_closed_leaves_it_closed() {
+        use gpui::{point, px};
+        let at_horizon = point(px(10.), px(20.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_horizon, "Horizon".to_string())),
+                Some(at_horizon),
+                "Horizon",
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn a_menu_closed_on_empty_space_stays_closed_until_the_next_press() {
+        use gpui::{point, px};
+        // The press on empty space only ran the menu's mouse-down-out: nothing is open,
+        // and its record sits at that empty position.
+        let at_empty = point(px(200.), px(20.));
+        let at_horizon = point(px(10.), px(20.));
+        let closed = Some((at_empty, "Horizon".to_string()));
+        // The next press, on Horizon's row at its own position, is new: it opens.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed.clone(), Some(at_horizon), "Horizon",),
+            Some(("Horizon".to_string(), false))
+        );
+        // A keyboard click has no press position, so it toggles as before too.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed, None, "Horizon"),
+            Some(("Horizon".to_string(), false))
         );
     }
 
@@ -6007,6 +6270,17 @@ mod tests {
         assert_eq!(play_press(true, Some(true), true), PlayPress::Nothing);
     }
 
+    /// Home's one button never says Play over a click that prepares, or that cannot play.
+    #[test]
+    fn play_says_what_it_will_do() {
+        use super::{play_label, play_press};
+        let say = |prepared, owner| play_label(play_press(prepared, owner, false), owner);
+        assert_eq!(say(true, Some(true)), "Play");
+        assert_eq!(say(false, Some(true)), "Prepare & play");
+        assert_eq!(say(false, Some(false)), "Sign in to play");
+        assert_eq!(say(false, None), "Play");
+    }
+
     /// A server's Join (and every other shortcut) waits like Play: not while the version's
     /// first download and preparation run (#horizon-bugs, 0.2.23: a white window opened).
     #[test]
@@ -6020,6 +6294,184 @@ mod tests {
         assert!(!starts_now(true, true, false), "prepared again under way");
         assert!(!starts_now(false, false, false), "not prepared");
         assert!(!starts_now(true, false, true), "already running");
+    }
+
+    /// A sidebar row says Running or Starting for the instance that was started, not for
+    /// whichever one is selected (#16186).
+    #[test]
+    fn a_row_shows_the_game_of_its_own_instance_only() {
+        use super::frame::{row_phase, running_ids, RowPhase};
+        assert_eq!(row_phase("a", &["a"], None), Some(RowPhase::Running));
+        assert_eq!(row_phase("b", &["a"], None), None, "B is only selected");
+        assert_eq!(row_phase("a", &[], Some("a")), Some(RowPhase::Starting));
+        assert_eq!(row_phase("b", &[], Some("a")), None);
+        assert_eq!(row_phase("a", &[], None), None, "nothing runs");
+        // Several games: one runs while another starts.
+        assert_eq!(row_phase("a", &["a"], Some("b")), Some(RowPhase::Running));
+        assert_eq!(row_phase("b", &["a"], Some("b")), Some(RowPhase::Starting));
+        assert_eq!(row_phase("b", &["a", "b"], None), Some(RowPhase::Running));
+        // The started instance deleted (ids don't change on a rename): no row has its game.
+        assert_eq!(row_phase("c", &["a"], Some("b")), None);
+        // The ids come from the run's own instance, and only while its game runs.
+        let run = ("a".to_string(), std::time::Instant::now());
+        assert_eq!(running_ids(true, Some(&run)), ["a"]);
+        assert!(running_ids(false, Some(&run)).is_empty());
+        assert!(
+            running_ids(true, None).is_empty(),
+            "a pack with no instance"
+        );
+    }
+
+    /// Home's play-time line and Play/Stop controls scope running and starting state to the
+    /// started instance, never claiming another selected instance is being played (#20630).
+    #[test]
+    fn home_shows_running_and_starting_for_the_started_instance_only() {
+        use super::frame::RowPhase;
+        use super::{other_game_info, other_game_label, selected_game_state, SelectedGameState};
+        use horizon_launcher::instances::{Channel, Instance, Kind};
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let run = ("inst-1".to_string(), started);
+
+        // Idle when neither running nor starting (even with stale metadata).
+        assert_eq!(
+            selected_game_state(Some("inst-1"), false, Some(&run), false, Some("inst-1")),
+            SelectedGameState::Idle
+        );
+
+        // Running: only the started instance sees SelectedRunning (preserving spawn Instant).
+        assert_eq!(
+            selected_game_state(Some("inst-1"), true, Some(&run), false, None),
+            SelectedGameState::SelectedRunning { since: started }
+        );
+        assert_eq!(
+            selected_game_state(Some("inst-2"), true, Some(&run), false, None),
+            SelectedGameState::OtherRunning { id: Some("inst-1") }
+        );
+        assert_eq!(
+            selected_game_state(None, true, Some(&run), false, None),
+            SelectedGameState::OtherRunning { id: Some("inst-1") }
+        );
+        assert_eq!(
+            selected_game_state(Some("inst-1"), true, None, false, None),
+            SelectedGameState::OtherRunning { id: None }
+        );
+        // Running takes precedence over starting if both flags are set.
+        assert_eq!(
+            selected_game_state(Some("inst-2"), true, Some(&run), true, Some("inst-2")),
+            SelectedGameState::OtherRunning { id: Some("inst-1") }
+        );
+
+        // Starting: only the starting instance sees SelectedStarting.
+        assert_eq!(
+            selected_game_state(Some("inst-1"), false, None, true, Some("inst-1")),
+            SelectedGameState::SelectedStarting
+        );
+        assert_eq!(
+            selected_game_state(Some("inst-2"), false, None, true, Some("inst-1")),
+            SelectedGameState::OtherStarting { id: Some("inst-1") }
+        );
+        assert_eq!(
+            selected_game_state(Some("inst-1"), false, None, true, None),
+            SelectedGameState::OtherStarting { id: None }
+        );
+
+        let make = |id: &str, name: &str, kind: Kind| Instance {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            work: PathBuf::new(),
+            home: PathBuf::new(),
+            icon: None,
+            group: None,
+            version: None,
+            channel: Channel::Nightly,
+            held: Default::default(),
+            native_profile: Default::default(),
+            played: Duration::ZERO,
+            last_played: None,
+            launch: Default::default(),
+            java: None,
+        };
+        let mut instances = [
+            make("inst-1", "Horizon", Kind::Default),
+            make("inst-2", "Latest", Kind::Own),
+            make("blank", "   ", Kind::Own),
+            make("port:cool-pack", "Cool Pack", Kind::Port),
+            make("pack:reg-pack", "Registry Pack", Kind::Pack),
+        ];
+        instances[4].work = PathBuf::from("registry/reg-pack");
+
+        assert_eq!(
+            other_game_info(&instances, Some("inst-1")),
+            (Some("Horizon"), true)
+        );
+        assert_eq!(
+            other_game_info(&instances, Some("inst-2")),
+            (Some("Latest"), true)
+        );
+        assert_eq!(
+            other_game_info(&instances, Some("blank")),
+            (None, true),
+            "blank names fall back to generic copy"
+        );
+        assert_eq!(
+            other_game_info(&instances, Some("port:cool-pack")),
+            (Some("Cool Pack"), false),
+            "ported modpacks have no Home page so Stop stays reachable"
+        );
+        assert_eq!(
+            other_game_info(&instances, Some("pack:reg-pack")),
+            (Some("Registry Pack"), true)
+        );
+        assert_eq!(other_game_info(&instances, Some("deleted")), (None, false));
+
+        let registry = instances[4].clone();
+        let mut duplicate = registry.clone();
+        duplicate.work = PathBuf::from("untouched/copy");
+        let open = super::instances_page::registry_pack_on_home;
+        assert_eq!(
+            open(std::slice::from_ref(&registry), &registry.work),
+            Some(&registry)
+        );
+        assert!(open(std::slice::from_ref(&registry), &duplicate.work).is_none());
+        assert!(open(std::slice::from_ref(&duplicate), &duplicate.work).is_none());
+        let play = super::glass_palette::play_target;
+        let id = registry.id.as_str();
+        assert_eq!(play(&instances, id, &registry.work), Some(&registry));
+        assert!(play(&instances, id, &duplicate.work).is_none());
+        let copies = [registry, duplicate];
+        assert!(play(&copies, &copies[0].id, &copies[0].work).is_none());
+        assert!(play(&copies[1..], &copies[0].id, &copies[0].work).is_none());
+        assert!(open(&copies, &PathBuf::from("registry/reg-pack")).is_none());
+        assert_eq!(
+            other_game_info(&copies, Some("pack:reg-pack")),
+            (Some("Registry Pack"), false)
+        );
+        assert_eq!(other_game_info(&instances, None), (None, false));
+
+        assert_eq!(
+            other_game_label(RowPhase::Running, Some("Horizon")),
+            "Horizon is running"
+        );
+        assert_eq!(
+            other_game_label(RowPhase::Running, Some("   ")),
+            "Another instance is running"
+        );
+        assert_eq!(
+            other_game_label(RowPhase::Running, None),
+            "Another instance is running"
+        );
+        assert_eq!(
+            other_game_label(RowPhase::Starting, Some("Horizon")),
+            "Horizon is starting"
+        );
+        assert_eq!(
+            other_game_label(RowPhase::Starting, None),
+            "Another instance is starting"
+        );
     }
 
     #[test]
@@ -6063,18 +6515,6 @@ mod tests {
     }
 
     #[test]
-    fn the_offline_name_is_read_from_its_key() {
-        use super::player_name;
-        assert_eq!(
-            player_name("name:Player63010\n").as_deref(),
-            Some("Player63010")
-        );
-        assert_eq!(player_name("name:Steve\r\n").as_deref(), Some("Steve"));
-        assert_eq!(player_name("Player63010\n"), None);
-        assert_eq!(player_name(""), None);
-    }
-
-    #[test]
     fn counts_get_thousands_separators() {
         let shown: Vec<String> = [0, 7, 999, 1000, 12_300, 1_234_500]
             .into_iter()
@@ -6083,3 +6523,5 @@ mod tests {
         assert_eq!(shown, ["0", "7", "999", "1,000", "12,300", "1,234,500"]);
     }
 }
+
+mod native_build;

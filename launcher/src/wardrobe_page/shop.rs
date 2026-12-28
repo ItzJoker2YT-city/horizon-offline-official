@@ -89,6 +89,17 @@ fn unpack<'a>(id: &'a str, c: &'a Catalogue, me: &'a Me) -> Vec<&'a str> {
     }
 }
 
+/// The hash of a picture of `ids` worn by `skin` (its file's pointer, plus one when slim): each
+/// item file's hash, "-" for one not loaded yet. The catalogue is read from disk at once and the
+/// files come a moment later; a picture drawn without them must not stand once they are here.
+fn drawn_from(ids: &[&str], c: &Catalogue, skin: usize, loaded: impl Fn(&str) -> bool) -> String {
+    let hashes: Vec<&str> = (ids.iter())
+        .filter_map(|i| c.items.iter().find(|e| e.id == *i))
+        .map(|e| if loaded(&e.id) { e.hash.as_str() } else { "-" })
+        .collect();
+    format!("{}|{skin:x}", hashes.join(","))
+}
+
 /// An id's name and line: a set's, the founder set's or an item's.
 fn about(id: &str, c: &Catalogue, lang: &str) -> (String, Option<String>) {
     if id == FOUNDER_SET {
@@ -132,19 +143,26 @@ fn tint(slot: &str) -> u32 {
 
 /// A tile's ground: the page's colour nearly solid (the sky doesn't show through), `colour`
 /// washing down from the top at `top`.
-fn ground(colour: Hsla, top: f32) -> [Div; 2] {
+fn ground(colour: Hsla, top: f32, r: f32) -> [Div; 2] {
     let solid = if ui::light() {
         gpui::white().opacity(0.86)
     } else {
         ui::color(horizon_theme::glass::PAGE).opacity(0.84)
     };
     [
-        div().absolute().top_0().left_0().size_full().bg(solid),
         div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
+            .rounded(px(r))
+            .bg(solid),
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded(px(r))
             .bg(gpui::linear_gradient(
                 180.,
                 gpui::linear_color_stop(colour.opacity(top), 0.),
@@ -190,7 +208,12 @@ impl BodyMotion for Played {
 impl Launcher {
     pub(crate) fn shop_page(&mut self, cx: &mut Context<Self>) -> Div {
         let page = div().flex().flex_col().gap(px(28.));
-        let title = ui::page_head(tr("Shop"), "").mb(px(0.));
+        let title = ui::page_head(
+            tr("Shop"),
+            tr("Try cosmetics on here. You pay on playhorizon.dev."),
+        )
+        .mb(px(0.));
+        self.follow_selected_player();
         if self.wardrobe.is_none() && self.wardrobe_account().is_none() {
             return page.child(title).child(self.wardrobe_sign_in(cx));
         }
@@ -288,17 +311,14 @@ impl Launcher {
             .collect()
     }
 
-    /// What `id`'s picture shows, and the hash of what it is drawn from (the item files', and the
-    /// skin's when the player is in it).
+    /// What `id`'s picture shows, and the hash of what it is drawn from (`drawn_from`).
     fn shop_subject(&self, id: &str, c: &Catalogue, me: &Me) -> Option<(Subject, String)> {
         let items = self.shop_items(id, c, me);
-        let hashes: Vec<&str> = (unpack(id, c, me).into_iter())
-            .filter_map(|i| c.items.iter().find(|e| e.id == i))
-            .map(|e| e.hash.as_str())
-            .collect();
         let skin = (self.wardrobe.as_ref().and_then(|w| w.skin.as_ref()))
             .map_or(0, |(s, slim)| Arc::as_ptr(s) as usize + usize::from(*slim));
-        let hash = format!("{}|{skin:x}", hashes.join(","));
+        let hash = drawn_from(&unpack(id, c, me), c, skin, |i| {
+            (self.wardrobe.as_ref()).is_some_and(|w| w.items.contains_key(i))
+        });
         if let Some(set) = c.sets.iter().find(|s| s.id == id) {
             // The pack: its looks side by side, else its items worn together.
             let looks: Vec<Vec<Arc<Item>>> = (c.sets.iter())
@@ -440,21 +460,15 @@ impl Launcher {
         if id == FOUNDER_SET {
             return String::new();
         }
+        if rules::owns(id, c, owned) {
+            return tr("Owned").into();
+        }
         if let Some(s) = c.supporter.as_ref().filter(|s| s.item == id) {
-            if owned.contains(id) {
-                return tr("Owned").into();
-            }
             let min = s.min.get(currency).copied().unwrap_or(0);
             return format!("{}+", rules::format_price(min, currency));
         }
         if let Some(s) = c.sets.iter().find(|s| s.id == id) {
-            return match rules::set_price(s, c, owned, currency) {
-                (_, mine) if mine == s.items.len() => tr("Owned").into(),
-                (amount, _) => rules::format_price(amount, currency),
-            };
-        }
-        if owned.contains(id) {
-            return tr("Owned").into();
+            return rules::format_price(rules::set_price(s, c, owned, currency).0, currency);
         }
         (c.items.iter().find(|e| e.id == id))
             .and_then(|e| e.prices.get(currency))
@@ -474,8 +488,6 @@ impl Launcher {
             .iter()
             .find(|e| e.id == id)
             .map_or("", |e| e.hash.as_str());
-        let line = (item.as_ref().and_then(|i| i.tag))
-            .map(|g| gpui::rgb(u32::from_be_bytes([0, g.line[0], g.line[1], g.line[2]])));
         let mark = item.map(|i| {
             let key = format!("{id}@shop{size}");
             (self.wardrobe_marks)
@@ -507,7 +519,6 @@ impl Launcher {
                     .child(me.name.clone()),
             )
             .children(mark.map(|m| gpui::img(m).size(px(16. * size))))
-            .when_some(line, |d, c| d.border_b_2().border_color(c))
     }
 
     /// A tile: the thing drawn on its colour, its name, its price; lifted under the pointer.
@@ -532,28 +543,25 @@ impl Launcher {
             div().child(self.shop_name_tag(id, c, me, 1.6))
         } else {
             let image = self.shop_picture(id, (w, picture_h), c, me);
-            div().children(image.map(|i| gpui::img(i).w(px(w)).h(px(picture_h))))
+            div().children(image.map(|i| {
+                gpui::img(i)
+                    .w(px(w))
+                    .h(px(picture_h))
+                    .rounded_t(px(radius::PANEL))
+            }))
         };
         let (hovered, chosen) = (id.to_owned(), id.to_owned());
         div().w(px(w)).h(px(h)).child(
             keyboard(div().id(SharedString::from(format!("shop-tile-{id}"))), &t)
                 .relative()
-                .when(up, |d| d.top(px(-6.)))
                 .flex()
                 .flex_col()
                 .w(px(w))
                 .h(px(h))
-                .overflow_hidden()
+                .cut_straight()
                 .rounded(px(radius::PANEL))
                 .cursor_pointer()
-                .children(ground(colour, if up { 0.5 } else { 0.36 }))
-                .border_1()
-                .border_color(if up {
-                    colour.opacity(0.9)
-                } else {
-                    ui::white(0.10)
-                })
-                .when(up, |d| d.shadow_lg())
+                .children(ground(colour, if up { 0.5 } else { 0.36 }, radius::PANEL))
                 .child(
                     div()
                         .flex()
@@ -576,7 +584,12 @@ impl Launcher {
                                 .truncate()
                                 .child(name),
                         )
-                        .child(ui::text(14., FontWeight::MEDIUM, ink::BODY).child(price)),
+                        .child(if price == tr("Owned") {
+                            // Owned reads as a chip, a price as text.
+                            super::purchases::chip(true, price).self_start()
+                        } else {
+                            ui::text(14., FontWeight::MEDIUM, ink::BODY).child(price)
+                        }),
                 )
                 .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                     let next = on.then(|| hovered.clone());
@@ -725,13 +738,16 @@ impl Launcher {
         let warm = ui::color(tint("head"));
         let open = id.to_owned();
         let opened = id.to_owned();
-        let buy = button("shop-hero-buy", "Buy", Kind::Primary, &t).on_click(cx.listener(
-            move |this, _: &ClickEvent, _, cx| {
-                this.shop.selected = Some(open.clone());
-                this.shop.said = None;
-                cx.notify();
-            },
-        ));
+        // What the account owns already has nothing to buy: "Owned" alone.
+        let buy = (!rules::owns(id, c, owned)).then(|| {
+            button("shop-hero-buy", "Buy", Kind::Primary, &t).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.shop.selected = Some(open.clone());
+                    this.shop.said = None;
+                    cx.notify();
+                },
+            ))
+        });
         div()
             .id("shop-hero")
             .relative()
@@ -739,30 +755,34 @@ impl Launcher {
             .items_center()
             .w_full()
             .h(px(HERO.1))
-            .overflow_hidden()
+            .cut_straight()
             .rounded(px(radius::MODAL))
             .cursor_pointer()
-            .children(ground(accent, 0.0).into_iter().take(1))
+            .children(ground(accent, 0.0, radius::MODAL).into_iter().take(1))
             .child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .size_full()
+                    .rounded(px(radius::MODAL))
                     .bg(gpui::linear_gradient(
                         100.,
                         gpui::linear_color_stop(warm.opacity(0.38), 0.),
                         gpui::linear_color_stop(accent.opacity(0.34), 1.),
                     )),
             )
-            .border_1()
-            .border_color(ui::white(0.12))
             .child(
                 div()
                     .flex_none()
                     .w(px(HERO.0))
                     .h(px(HERO.1))
-                    .children(picture.map(|i| gpui::img(i).w(px(HERO.0)).h(px(HERO.1)))),
+                    .children(picture.map(|i| {
+                        gpui::img(i)
+                            .w(px(HERO.0))
+                            .h(px(HERO.1))
+                            .rounded_l(px(radius::MODAL))
+                    })),
             )
             .child(
                 div()
@@ -792,7 +812,7 @@ impl Launcher {
                             .gap(px(18.))
                             .pt(px(10.))
                             .child(ui::text(26., FontWeight::SEMIBOLD, ink::FULL).child(price))
-                            .child(buy),
+                            .children(buy),
                     ),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -816,13 +836,13 @@ impl Launcher {
         let t = self.theme;
         let lang = game_language();
         let (name, line) = about(id, c, lang);
-        let back = button("shop-back", "←", Kind::Ghost, &t).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
+        let back = button("shop-back", "← Back to the shop", Kind::Ghost, &t).on_click(
+            cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.shop.selected = None;
                 this.shop.said = None;
                 cx.notify();
-            },
-        ));
+            }),
+        );
         // The player, with the name tag tried on over the head.
         let tag = self.shop_tried(me, c).remove("name_tag");
         let name_tag = match tag {
@@ -846,11 +866,9 @@ impl Launcher {
             .flex_none()
             .p(px(20.))
             .relative()
-            .overflow_hidden()
+            .cut_straight()
             .rounded(px(radius::MODAL))
-            .children(ground(colour, 0.36))
-            .border_1()
-            .border_color(ui::white(0.10))
+            .children(ground(colour, 0.36, radius::MODAL))
             .child(name_tag)
             .child(div().w(px(VIEW.0)).h(px(VIEW.1)).children(
                 viewer.map(|v| viewer::frame(v, VIEW, self.shop.dragging, Self::shop_drag(cx))),
@@ -927,19 +945,22 @@ impl Launcher {
             div().child(self.shop_name_tag(id, c, me, 0.8))
         } else {
             let image = self.shop_picture(id, (PIECE.0, PIECE_PICTURE), c, me);
-            div().children(image.map(|i| gpui::img(i).w(px(PIECE.0)).h(px(PIECE_PICTURE))))
+            div().children(image.map(|i| {
+                gpui::img(i)
+                    .w(px(PIECE.0))
+                    .h(px(PIECE_PICTURE))
+                    .rounded_t(px(radius::LARGE))
+            }))
         };
         div()
             .flex()
             .flex_col()
             .w(px(PIECE.0))
             .h(px(PIECE.1))
-            .overflow_hidden()
+            .cut_straight()
             .relative()
             .rounded(px(radius::LARGE))
-            .children(ground(colour, 0.3))
-            .border_1()
-            .border_color(ui::white(0.08))
+            .children(ground(colour, 0.3, radius::LARGE))
             .child(
                 div()
                     .flex()
@@ -1079,6 +1100,26 @@ mod tests {
             ..Default::default()
         }];
         c
+    }
+
+    #[test]
+    fn a_picture_is_drawn_again_once_its_item_files_arrive() {
+        let c: Catalogue = serde_json::from_str(
+            r#"{"items": [{"id": "hat", "hash": "h1", "slot": "head", "names": {}},
+                          {"id": "tee", "hash": "t1", "slot": "torso", "names": {}}],
+                "claim": {"state": "closed", "items": [], "open": false}}"#,
+        )
+        .unwrap();
+        let look = ["hat", "tee"];
+        let before = drawn_from(&look, &c, 7, |_| false);
+        let one = drawn_from(&look, &c, 7, |i| i == "hat");
+        let both = drawn_from(&look, &c, 7, |_| true);
+        assert_ne!(before, one);
+        assert_ne!(one, both);
+        // Same files, same skin: the picture stands.
+        assert_eq!(both, drawn_from(&look, &c, 7, |_| true));
+        // Another skin: drawn again.
+        assert_ne!(both, drawn_from(&look, &c, 8, |_| true));
     }
 
     #[test]

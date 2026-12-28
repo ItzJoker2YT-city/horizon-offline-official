@@ -32,9 +32,38 @@ use horizon_shaders::Shadow;
 
 use super::Frame;
 
+/// Classic pack camera origin (shader-packs-spec OQ-10). Walk up to 30,000 blocks on
+/// each horizontal axis before moving its origin. After a horizontal teleport of more
+/// than 1,000 blocks on an axis, snap that axis's origin to a whole multiple of 30,000
+/// so world-anchored pack patterns stay aligned. Never shift altitude.
+fn camera_wrap_offset(origin: DVec3, camera: DVec3, previous: DVec3) -> DVec3 {
+    const RANGE: f64 = 30_000.0;
+    const TELEPORT: f64 = 1_000.0;
+    let axis = |value: f64, prev: f64, offset: f64| {
+        if (value - prev).abs() > TELEPORT {
+            value - value.rem_euclid(RANGE)
+        } else {
+            let local = value - offset;
+            if local.abs() >= RANGE {
+                // A first frame can start many ranges away from the world origin.
+                offset + (local / RANGE).trunc() * RANGE
+            } else {
+                offset
+            }
+        }
+    };
+    DVec3::new(
+        axis(camera.x, previous.x, origin.x),
+        0.0,
+        axis(camera.z, previous.z, origin.z),
+    )
+}
+
 /// What the game passes for the pack's uniforms, beyond what `Frame` carries.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackInputs {
+    /// Crosshair block corner and its particle sprite's atlas layer.
+    pub selected_block: Option<([i32; 3], Option<u32>)>,
     /// `Level.getDayTime`.
     pub day_time: i64,
     /// The interpolated rain and thunder levels, 0..1.
@@ -56,6 +85,9 @@ pub struct PackInputs {
     pub rainfall: f32,
     /// Whether the biome at the camera is known (its chunk is loaded).
     pub biome_known: bool,
+    /// The running native pack's `frame.biome_key` for the biome at the camera: the first
+    /// `[[biomes]]` entry naming it, 0 when none does or the chunk isn't loaded.
+    pub biome_key: u32,
     /// `heldItemId`, `heldItemId2` (item.properties, 5.3) and `heldBlockLightValue(2)`.
     pub held_items: [i32; 2],
     pub held_light: [i32; 2],
@@ -87,9 +119,22 @@ pub struct PackInputs {
     pub end_flash_direction: Vec3,
     /// The dimension type's `ambient_light` (`ambientLight`).
     pub ambient_light: f32,
+    /// The camera's dimension for a Horizon pack (`Frame.dimension`): 0 the Overworld, -1 the
+    /// Nether, 1 the End, 2 one a data pack or a mod adds.
+    pub dimension: i32,
     /// The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness):
     /// `playerMood` and `constantMood`.
     pub mood: f32,
+    /// `bossBattle`: which boss bar shows, 0 none, 1 custom, 2 the Ender Dragon,
+    /// 3 the Wither, 4 a raid.
+    pub boss_battle: i32,
+    /// The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y),
+    /// for a Horizon pack's `frame.held_item`; 0 where a hand is empty or no entry names its
+    /// item.
+    pub held_item: [u32; 2],
+    /// `lightningBoltPosition`: the last bolt drawn this frame, camera-relative,
+    /// with `w` 1, or all zero when none was drawn (see [`lightning_bolt_position`]).
+    pub lightning_bolt_position: [f32; 4],
     /// Under `HORIZON_STILL`, the world's ticks: the pack's clock (`frameTimeCounter`,
     /// `frameCounter`) instead of the wall clock and the frames drawn, and smoothed values
     /// (`wetness`, `eyeBrightnessSmooth`, `centerDepthSmooth`) at their targets.
@@ -129,6 +174,17 @@ pub fn cloud_height(sky: &crate::environment::Sky) -> f32 {
     sky.cloud_height
 }
 
+/// The `lightningBoltPosition` uniform (spec 5.2) for the bolts drawn this frame, in draw
+/// order: the last one's foot relative to the camera, in double precision as the bolt
+/// renderer offsets its instances, with `w` 1; all zero when none was drawn, so a pack tells
+/// a drawn bolt from none by `w` alone.
+pub fn lightning_bolt_position(camera: DVec3, bolts: &[super::lightning::Bolt]) -> [f32; 4] {
+    bolts.last().map_or([0.0; 4], |bolt| {
+        let d = (DVec3::from_array(bolt.at) - camera).as_vec3();
+        [d.x, d.y, d.z, 1.0]
+    })
+}
+
 /// The local player's state behind Iris's status uniforms (`currentPlayerHealth`,
 /// `isSpectator`, `is_burning`...).
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,9 +210,9 @@ pub struct PlayerStatus {
 }
 
 /// `maxPlayerHunger`, `maxPlayerAir` and `maxPlayerArmor`: Minecraft's own maximums.
-const MAX_HUNGER: f32 = 20.0;
-const MAX_AIR: f32 = 300.0;
-const MAX_ARMOR: f32 = 50.0;
+pub(super) const MAX_HUNGER: f32 = 20.0;
+pub(super) const MAX_AIR: f32 = 300.0;
+pub(super) const MAX_ARMOR: f32 = 50.0;
 
 /// One uniform's value: up to 16 floats or 3 integers.
 #[derive(Clone, Copy, Debug)]
@@ -204,37 +260,42 @@ impl Value {
 
     /// Writes the value as the type the pack declared, at `offset` of a std140 block.
     pub fn write(&self, ty: &str, out: &mut [u8], offset: usize) {
-        let ints = matches!(ty, "int" | "bool" | "uint") || ty.starts_with(['i', 'u']);
-        let (floats, integers): ([f32; 16], [i32; 16]) = match *self {
-            Value::F(f) => (f, f.map(|v| v as i32)),
-            Value::I(i) => {
-                let mut f = [0.0; 16];
-                let mut v = [0; 16];
-                for k in 0..3 {
-                    f[k] = i[k] as f32;
-                    v[k] = i[k];
-                }
-                (f, v)
-            }
+        let count = match ty.as_bytes().last() {
+            Some(n @ b'2'..=b'4') if ty.contains("vec") => (n - b'0') as usize,
+            _ => 1,
         };
-        let count = match ty {
-            "mat4" => 16,
-            "mat3" => {
-                // std140: three columns, each padded to a vec4, from the mat4's upper left.
-                for c in 0..3 {
-                    let column: [f32; 3] = std::array::from_fn(|r| floats[c * 4 + r]);
-                    put(out, offset + c * 16, bytemuck::cast_slice(&column));
+        // Most values already have the requested representation. In particular, a float
+        // or matrix write need not convert all 16 components to integers.
+        if ty == "bool" || ty.starts_with(['i', 'u']) {
+            let mut integers = [0; 4];
+            match self {
+                Value::I(i) => integers[..3].copy_from_slice(i),
+                Value::F(f) => {
+                    for (dst, src) in integers[..count].iter_mut().zip(f) {
+                        *dst = *src as i32;
+                    }
                 }
-                return;
             }
-            t => match t.as_bytes().last() {
-                Some(n @ b'2'..=b'4') if t.contains("vec") => (n - b'0') as usize,
-                _ => 1,
-            },
-        };
-        if ints {
             put(out, offset, bytemuck::cast_slice(&integers[..count]));
+            return;
+        }
+
+        let mut converted = [0.0; 16];
+        let floats = match self {
+            Value::F(f) => f,
+            Value::I(i) => {
+                converted[..3].copy_from_slice(&i.map(|v| v as f32));
+                &converted
+            }
+        };
+        if ty == "mat3" {
+            // std140: three columns, each padded to a vec4, from the mat4's upper left.
+            for c in 0..3 {
+                let column = &floats[c * 4..c * 4 + 3];
+                put(out, offset + c * 16, bytemuck::cast_slice(column));
+            }
         } else {
+            let count = if ty == "mat4" { 16 } else { count };
             put(out, offset, bytemuck::cast_slice(&floats[..count]));
         }
     }
@@ -266,6 +327,9 @@ pub const NAMES: &[&str] = &[
     "viewWidth",
     "viewHeight",
     "aspectRatio",
+    "screenSize",
+    "fsrScreenSize",
+    "fsrRenderScale",
     "near",
     "far",
     "rainStrength",
@@ -374,8 +438,45 @@ pub const NAMES: &[&str] = &[
     "horizonDynamicLight13",
     "horizonDynamicLight14",
     "horizonDynamicLight15",
+    // Horizon's own: the boats' water patches, for the shadow pass's water (`water_patches`):
+    // how many, then each one's corner and y range, and its two horizontal edges.
+    "horizonWaterPatchCount",
+    "horizonWaterPatch0",
+    "horizonWaterPatch1",
+    "horizonWaterPatch2",
+    "horizonWaterPatch3",
+    "horizonWaterPatch4",
+    "horizonWaterPatch5",
+    "horizonWaterPatch6",
+    "horizonWaterPatch7",
+    "horizonWaterPatch8",
+    "horizonWaterPatch9",
+    "horizonWaterPatch10",
+    "horizonWaterPatch11",
+    "horizonWaterPatch12",
+    "horizonWaterPatch13",
+    "horizonWaterPatch14",
+    "horizonWaterPatch15",
+    "horizonWaterPatch16",
+    "horizonWaterPatch17",
+    "horizonWaterPatch18",
+    "horizonWaterPatch19",
+    "horizonWaterPatch20",
+    "horizonWaterPatch21",
+    "horizonWaterPatch22",
+    "horizonWaterPatch23",
+    "horizonWaterPatch24",
+    "horizonWaterPatch25",
+    "horizonWaterPatch26",
+    "horizonWaterPatch27",
+    "horizonWaterPatch28",
+    "horizonWaterPatch29",
+    "horizonWaterPatch30",
+    "horizonWaterPatch31",
     "isElytraFlying",
     "cloudHeight",
+    "bossBattle",
+    "lightningBoltPosition",
 ];
 
 /// What programs that draw the game's geometry (gbuffers, shadow) read as `fogMode`,
@@ -398,6 +499,7 @@ pub struct FrameUniforms {
     /// carry their smoothing and randoms.
     custom_restart: Option<u64>,
     previous: Option<(glam::DVec3, Mat4, Mat4)>,
+    camera_origin: DVec3,
     wetness: f32,
     eye_smooth: [f32; 2],
     /// `depthtex0` at the screen's centre as last read back, and `centerDepthSmooth`.
@@ -419,6 +521,7 @@ impl Default for FrameUniforms {
             frame: 0,
             custom_restart: None,
             previous: None,
+            camera_origin: DVec3::ZERO,
             wetness: 0.0,
             eye_smooth: [0.0; 2],
             center_depth_raw: None,
@@ -465,13 +568,42 @@ pub fn tilt_matrix(tilt: f32) -> Mat4 {
 
 /// The world direction of the shadow light (7.1): the sun by day, the moon by night.
 pub fn shadow_light(frame: &Frame, shadow: &Shadow) -> Vec3 {
-    let sun_angle = (frame.sky.sun_angle / 360.0 + 0.25).rem_euclid(1.0);
-    let angle = if sun_angle < 0.5 {
-        frame.sky.sun_angle
+    moon_light(frame, shadow, frame.sky.moon_angle)
+}
+
+/// How far in degrees a native pack's light moves between Shadow Cache redraws: the sun covers
+/// it in about 0.8 s of a running day, and a shadow 10 blocks long moves 0.04 blocks.
+pub const NATIVE_LIGHT_STEP: f32 = 0.25;
+
+/// `shadow_light` with the moon at `moon_angle` degrees (a native pack's `[sky] moon_period`),
+/// stepped for the Shadow Cache: with it on and a pack whose terrain shadow can be kept
+/// (`keepable`: no `[vertex]` or `[displacement]`), its sky angle moves in steps of
+/// `NATIVE_LIGHT_STEP`, so the kept map stays the light's between steps instead of being drawn
+/// again every frame of a running day. `shaders/` packs keep `shadow_light`, to Iris's bit.
+pub fn native_light(frame: &Frame, shadow: &Shadow, moon_angle: f32, keepable: bool) -> Vec3 {
+    let angle = light_angle(frame, moon_angle);
+    let angle = if frame.shadow_cache && keepable {
+        (angle / NATIVE_LIGHT_STEP).round() * NATIVE_LIGHT_STEP
     } else {
-        frame.sky.moon_angle
+        angle
     };
     body(angle, shadow.sun_path_rotation).normalize()
+}
+
+/// `shadow_light` with the moon at `moon_angle` degrees (a native pack's `[sky] moon_period`).
+pub fn moon_light(frame: &Frame, shadow: &Shadow, moon_angle: f32) -> Vec3 {
+    body(light_angle(frame, moon_angle), shadow.sun_path_rotation).normalize()
+}
+
+/// The sky angle in degrees of the body that lights the frame: the sun by day, the moon (at
+/// `moon_angle`) by night.
+pub fn light_angle(frame: &Frame, moon_angle: f32) -> f32 {
+    let sun_angle = (frame.sky.sun_angle / 360.0 + 0.25).rem_euclid(1.0);
+    if sun_angle < 0.5 {
+        frame.sky.sun_angle
+    } else {
+        moon_angle
+    }
 }
 
 /// A sky angle in degrees as the fraction of a day Iris 1.11.7 gives packs (`sunAngle`,
@@ -479,6 +611,35 @@ pub fn shadow_light(frame: &Frame, shadow: &Shadow) -> Vec3 {
 /// / 360` in floats to the last bit, by day and by night.
 fn day_fraction(degrees: f32) -> f32 {
     (degrees + 90.0) % 360.0 / 360.0
+}
+
+/// The frame's [`WorldLook`](crate::render_slots::WorldLook) for `world_drawn`: `pack` is the
+/// shader pack's sun path rotation and moon angle in degrees, a `shaders/` or a native one (a
+/// native pack's `[sky] moon_period` orbits its moon; `None`: no pack drew the frame).
+pub fn world_look(frame: &Frame, pack: Option<(f32, f32)>) -> crate::render_slots::WorldLook {
+    let sky = &frame.sky;
+    let (tilt, moon) = pack.unwrap_or((0.0, sky.moon_angle));
+    let (fog_color, fog) = super::fog_uniform(frame);
+    let rgb1 = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+    crate::render_slots::WorldLook {
+        sky_color: rgb1(sky.sky_color),
+        fog_color,
+        fog,
+        sun_direction: body(sky.sun_angle, tilt).normalize(),
+        moon_direction: body(moon, tilt).normalize(),
+        light_direction: body(light_angle(frame, moon), tilt).normalize(),
+        sun_angle: day_fraction(sky.sun_angle),
+        sky_light_factor: sky.sky_light_factor,
+        sky_light_color: sky.sky_light_color,
+        ambient_light_color: sky.ambient_light_color,
+        block_light_tint: sky.block_light_tint,
+        sunrise_color: sky.sunrise_color,
+        star_brightness: sky.star_brightness,
+        underwater: frame.underwater,
+        water_fog_color: frame.water_fog,
+        night_vision: frame.night_vision,
+        shader_pack: pack.is_some(),
+    }
 }
 
 /// `shadowAngle`: the day fraction of the body that casts the shadows, the sun by day and the
@@ -731,6 +892,12 @@ fn smooth(value: f32, target: f32, half_life: f32, dt: f32) -> f32 {
 }
 
 impl FrameUniforms {
+    /// `atlasSize` for a draw: the size of the texture bound to its `texture` (`bound` when a
+    /// pass overrides the block atlas), else the block atlas's size.
+    pub(super) fn atlas_size(&self, bound: Option<[u32; 2]>) -> Value {
+        Value::i(&bound.unwrap_or(self.atlas).map(|side| side as i32))
+    }
+
     /// Forgets the frames before (the previous camera, smoothed values, the clock and the
     /// centre depth), keeping the pack's atlas size and shadow settings.
     pub(super) fn reset_history(&mut self) {
@@ -773,11 +940,15 @@ impl FrameUniforms {
         };
         let (projection, projection_inverse) =
             pack_projection(frame.fov_degrees, aspect, frame.depth_far);
-        let camera = frame.camera.as_vec3();
         let first_frame = self.previous.is_none();
         let (previous_exact, previous_view, previous_projection) =
             self.previous.unwrap_or((frame.camera, view, projection));
-        let previous_camera = previous_exact.as_vec3();
+        // Rebase both frames before converting to f32. A change of origin must not
+        // show up in the motion vector used by the pack's temporal reprojection.
+        let wrap = camera_wrap_offset(self.camera_origin, frame.camera, previous_exact);
+        self.camera_origin = wrap;
+        let camera = (frame.camera - wrap).as_vec3();
+        let previous_camera = (previous_exact - wrap).as_vec3();
         self.previous = Some((frame.camera, view, projection));
         // The camera's whole blocks and the rest, exact however far from the origin.
         let whole = |p: glam::DVec3| p.floor();
@@ -870,6 +1041,7 @@ impl FrameUniforms {
             ),
         };
 
+        let patches = water_patches(frame.entities);
         let value = |name: &str| -> Value {
             let v3 = |v: Vec3| Value::f(&v.to_array());
             let m4 = |m: Mat4| Value::f(&m.to_cols_array());
@@ -880,8 +1052,9 @@ impl FrameUniforms {
                 "cameraPositionFract" => fract(frame.camera),
                 "previousCameraPositionInt" => int(previous_exact),
                 "previousCameraPositionFract" => fract(previous_exact),
-                // The camera is the eye in first person.
-                "eyePosition" => v3(frame.eye.as_vec3()),
+                // The camera is the eye in first person; both world-space positions share the
+                // same whole-block origin. Compute the relative offset in doubles.
+                "eyePosition" => v3((frame.eye - wrap).as_vec3()),
                 "relativeEyePosition" => v3((frame.camera - frame.eye).as_vec3()),
                 "playerLookVector" | "playerBodyVector" => v3(look),
                 "firstPersonCamera" => Value::i(&[i32::from(frame.first_person)]),
@@ -915,6 +1088,14 @@ impl FrameUniforms {
                 "viewWidth" => Value::f(&[size[0] as f32]),
                 "viewHeight" => Value::f(&[size[1] as f32]),
                 "aspectRatio" => Value::f(&[aspect]),
+                // The upscaler a pack runs needs its own view of the frame (#16757): the size
+                // it draws at (`screenSize`, `fsrScreenSize`) is the pack's render size, and
+                // the scale it renders at is 1 — Horizon already divides the world by the
+                // Upscaling ratio, so a pack's FSR pass needs to scale nothing itself. Like
+                // every other name in `NAMES`, these are built-ins: a `uniform.*` of the same
+                // name that a pack declares reads ours (`pack_post::index_in`).
+                "screenSize" | "fsrScreenSize" => Value::f(&[size[0] as f32, size[1] as f32]),
+                "fsrRenderScale" => Value::f(&[1.0]),
                 "near" => Value::f(&[0.05]),
                 // The chunk render distance, not the distant terrain's reach.
                 "far" => Value::f(&[frame.detail_distance]),
@@ -960,6 +1141,11 @@ impl FrameUniforms {
                 "gbufferProjectionInverse" => m4(projection_inverse),
                 "gbufferPreviousModelView" => m4(previous_view),
                 "gbufferPreviousProjection" => m4(previous_projection),
+                "horizonWaterPatchCount" => Value::i(&[patches.len() as i32]),
+                n if water_patch_index(n).is_some() => Value::f(
+                    &(water_patch_index(n).and_then(|k| patches.get(k / 2).map(|p| p[k % 2])))
+                        .unwrap_or([0.0; 4]),
+                ),
                 "horizonDynamicLightCount" => Value::i(&[frame.dynamic_lights.len() as i32]),
                 n if dynamic_light_index(n).is_some() => Value::f(
                     &(dynamic_light_index(n).and_then(|k| frame.dynamic_lights.get(k)))
@@ -972,6 +1158,8 @@ impl FrameUniforms {
                 "heldBlockLightValue2" => Value::i(&[inputs.held_light[1]]),
                 "isElytraFlying" => Value::i(&[inputs.elytra_flying as i32]),
                 "cloudHeight" => Value::f(&[inputs.cloud_height]),
+                "bossBattle" => Value::i(&[inputs.boss_battle]),
+                "lightningBoltPosition" => Value::f(&inputs.lightning_bolt_position),
                 "cloudTime" => Value::f(&[inputs.cloud_time]),
                 "ambientLight" => Value::f(&[inputs.ambient_light]),
                 // Iris 1.11.7 gave both the same value in every scene measured.
@@ -1094,8 +1282,12 @@ fn components(name: &str) -> usize {
         | "fogColor"
         | "skyColor"
         | "endFlashPosition" => 3,
-        "eyeBrightness" | "eyeBrightnessSmooth" | "atlasSize" => 2,
-        "entityColor" => 4,
+        "eyeBrightness" | "eyeBrightnessSmooth" | "atlasSize" | "screenSize" | "fsrScreenSize" => 2,
+        "entityColor" | "lightningBoltPosition" => 4,
+        // Horizon's own vec4s, a dynamic light and half a boat's water patch box; their counts
+        // are ints.
+        n if n.starts_with("horizonDynamicLight") && n != "horizonDynamicLightCount" => 4,
+        n if n.starts_with("horizonWaterPatch") && n != "horizonWaterPatchCount" => 4,
         n if n.starts_with("gbuffer") || n.starts_with("shadow") && n != "shadowAngle" => 16,
         _ => 1,
     }
@@ -1167,6 +1359,28 @@ mod tests {
             (&matrix, "gbufferModelView", "mat4", true),
             (&matrix, "gbufferModelView", "mat3", false),
             (&Value::i(&[1]), GBUFFERS_FOG_MODE, "int", true),
+            // Horizon's own: a dynamic light and a water patch box half are vec4s, their counts
+            // ints.
+            (
+                &Value::f(&[1.0, 64.0, 2.0, 14.0]),
+                "horizonDynamicLight0",
+                "vec4",
+                true,
+            ),
+            (
+                &Value::f(&[1.0, 64.0, 2.0, 14.0]),
+                "horizonDynamicLight0",
+                "float",
+                false,
+            ),
+            (
+                &Value::f(&[0.5, -1.0, 62.0, 62.5]),
+                "horizonWaterPatch0",
+                "vec4",
+                true,
+            ),
+            (&Value::i(&[3]), "horizonDynamicLightCount", "int", true),
+            (&Value::i(&[1]), "horizonWaterPatchCount", "int", true),
         ] {
             assert_eq!(value.read_as(name, ty), kept, "{ty} {name}");
         }
@@ -1272,7 +1486,11 @@ mod tests {
             format!(r#"{{"attributes": {attributes}}}"#),
         )
         .unwrap();
-        let environment = crate::environment::Environment::load_dimension(&root, name).unwrap();
+        let environment = crate::environment::Environment::load_dimension(
+            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+            name,
+        )
+        .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         environment.sample(&crate::environment::Sample {
             day_time: 6000,
@@ -1299,7 +1517,12 @@ mod tests {
 
     #[test]
     fn elytra_and_cloud_height_uniforms_are_written() {
-        assert!(NAMES.ends_with(&["isElytraFlying", "cloudHeight"]));
+        assert!(NAMES.ends_with(&[
+            "isElytraFlying",
+            "cloudHeight",
+            "bossBattle",
+            "lightningBoltPosition"
+        ]));
         let mut out = vec![0u8; 16];
         Value::i(&[1]).write("bool", &mut out, 0);
         assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), 1);
@@ -1391,9 +1614,28 @@ pub(super) mod initial_history_tests {
             _ => panic!("float uniform expected"),
         }
     }
+    fn int3(u: &FrameUniforms, name: &str) -> [i32; 3] {
+        match u.values[index(name).unwrap()] {
+            Value::I(v) => v,
+            _ => panic!("integer uniform expected"),
+        }
+    }
     /// The bits of a matrix uniform.
     fn bits(u: &FrameUniforms, name: &str) -> [u32; 16] {
         float(u, name).map(f32::to_bits)
+    }
+    fn sky_uniforms(f: &mut Frame<'_>, tilt: f32, sun: u32, moon: u32) -> FrameUniforms {
+        f.sky.sun_angle = f32::from_bits(sun);
+        f.sky.moon_angle = f32::from_bits(moon);
+        let mut u = FrameUniforms {
+            shadow: Shadow {
+                sun_path_rotation: tilt,
+                ..Shadow::default()
+            },
+            ..FrameUniforms::default()
+        };
+        u.update(f, &PackInputs::default(), [1280, 720]);
+        u
     }
 
     /// `shadowProjection` and its inverse to the last bit, as a probe pack of ours read them
@@ -1402,7 +1644,7 @@ pub(super) mod initial_history_tests {
     /// 100-block offset; one it doesn't set is -100.05 (near) or 156 (far).
     #[test]
     fn the_shadow_projection_is_iris_s_for_the_pack_s_planes() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let f = frame(&hud);
         let (o, z, one) = (0, 0x80000000, 0x3f800000);
         type Case = (f32, Option<f32>, Option<f32>, [u32; 4], [u32; 4]);
@@ -1476,7 +1718,7 @@ pub(super) mod initial_history_tests {
     /// flying field of view (76.99999°) at 1280×720, the camera at (13.5, 69.62, -13.5).
     #[test]
     fn the_matrices_are_iris_to_the_last_bit() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(13.5, 68.0 + f64::from(1.62f32), -13.5);
         f.yaw = 90.0;
@@ -1560,7 +1802,7 @@ pub(super) mod initial_history_tests {
     /// angles are vanilla's timeline at those ticks.
     #[test]
     fn the_sun_moon_and_up_are_iris_s_to_the_last_bit() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         let o = 0;
         type Case = (f32, f32, f32, u32, u32, [[u32; 3]; 3], bool);
@@ -1630,16 +1872,7 @@ pub(super) mod initial_history_tests {
         for (tilt, yaw, pitch, sun, moon, [sun_at, moon_at, up], day) in cases {
             f.yaw = yaw;
             f.pitch = pitch;
-            f.sky.sun_angle = f32::from_bits(sun);
-            f.sky.moon_angle = f32::from_bits(moon);
-            let mut u = FrameUniforms {
-                shadow: Shadow {
-                    sun_path_rotation: tilt,
-                    ..Shadow::default()
-                },
-                ..FrameUniforms::default()
-            };
-            u.update(&f, &PackInputs::default(), [1280, 720]);
+            let u = sky_uniforms(&mut f, tilt, sun, moon);
             let vector = |name: &str| -> [u32; 3] {
                 let v = bits(&u, name);
                 [v[0], v[1], v[2]]
@@ -1657,19 +1890,10 @@ pub(super) mod initial_history_tests {
     /// negative x keeps its sign in the remainder.
     #[test]
     fn the_moon_s_shadow_matrices_are_iris_to_the_last_bit() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(-556.5, 75.0 + f64::from(1.62f32), 212.5);
-        f.sky.sun_angle = f32::from_bits(0x43107d5b);
-        f.sky.moon_angle = f32::from_bits(0x43a23eae);
-        let mut u = FrameUniforms {
-            shadow: Shadow {
-                sun_path_rotation: 30.0,
-                ..Shadow::default()
-            },
-            ..FrameUniforms::default()
-        };
-        u.update(&f, &PackInputs::default(), [1280, 720]);
+        let u = sky_uniforms(&mut f, 30.0, 0x43107d5b, 0x43a23eae);
         let (o, one) = (0, 0x3f800000);
         assert_eq!(
             bits(&u, "shadowModelView"),
@@ -1695,7 +1919,7 @@ pub(super) mod initial_history_tests {
     /// (13.5, 69.62, -13.5). The sky angles are vanilla's timeline at those ticks.
     #[test]
     fn the_shadow_matrices_turn_by_iris_s_angle_between_ticks() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(13.5, 68.0 + f64::from(1.62f32), -13.5);
         let (o, z, one, minus) = (0, 0x80000000, 0x3f800000, 0xbf800000);
@@ -1754,16 +1978,7 @@ pub(super) mod initial_history_tests {
             ),
         ];
         for (tilt, sun, moon, view, inverse) in cases {
-            f.sky.sun_angle = f32::from_bits(sun);
-            f.sky.moon_angle = f32::from_bits(moon);
-            let mut u = FrameUniforms {
-                shadow: Shadow {
-                    sun_path_rotation: tilt,
-                    ..Shadow::default()
-                },
-                ..FrameUniforms::default()
-            };
-            u.update(&f, &PackInputs::default(), [1280, 720]);
+            let u = sky_uniforms(&mut f, tilt, sun, moon);
             assert_eq!(bits(&u, "shadowModelView"), view, "{sun:x}");
             assert_eq!(bits(&u, "shadowModelViewInverse"), inverse, "{sun:x}");
         }
@@ -1771,7 +1986,7 @@ pub(super) mod initial_history_tests {
 
     #[test]
     fn first_history_is_current_then_tracks_the_actual_previous_frame() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut f = frame(&hud);
         let mut u = FrameUniforms::default();
         f.camera = DVec3::new(1024.25, -3.5, 11.75);
@@ -1792,7 +2007,8 @@ pub(super) mod initial_history_tests {
         let camera = float(&u, "cameraPosition");
         let view = float(&u, "gbufferModelView");
         let projection = float(&u, "gbufferProjection");
-        f.camera = DVec3::new(-100.0, 20.0, 40.0);
+        // Stay below the teleport threshold so the origin stays fixed.
+        f.camera = DVec3::new(100.0, 20.0, 40.0);
         f.yaw = 90.0;
         f.pitch = 50.0;
         f.fov_degrees = 100.0;
@@ -1805,12 +2021,181 @@ pub(super) mod initial_history_tests {
             float(&u, "cameraPosition")
         );
     }
+
+    /// Far from the origin `cameraPosition` and `previousCameraPosition` are wrapped by whole
+    /// blocks, so a small step still gives a precise float difference for temporal reprojection
+    /// while `cameraPositionInt`/`Fract` and `eyePosition` keep their meanings.
+    #[test]
+    fn camera_positions_wrap_by_whole_blocks_to_keep_the_previous_frame_delta_precise() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        f.camera = DVec3::new(100_000.25, 64.5, -250_000.125);
+        f.eye = f.camera - DVec3::new(0.5, 0.0, 0.0);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        let camera = float(&u, "cameraPosition");
+        assert_eq!(camera[..3], [10_000.25, 64.5, -10_000.125]);
+        assert_eq!(int3(&u, "cameraPositionInt")[..3], [100_000, 64, -250_001]);
+        assert_eq!(
+            int3(&u, "previousCameraPositionInt")[..3],
+            [100_000, 64, -250_001]
+        );
+        let eye = float(&u, "eyePosition");
+        assert_eq!(eye[0], 9999.75);
+        assert_eq!(float(&u, "relativeEyePosition")[0], 0.5);
+        assert_eq!(float(&u, "eyeAltitude")[0], 64.5);
+
+        let delta = DVec3::new(0.02, 0.0, -0.013);
+        f.camera += delta;
+        f.eye += delta;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        let camera = float(&u, "cameraPosition");
+        let previous = float(&u, "previousCameraPosition");
+        assert_eq!(previous[..3], [10_000.25, 64.5, -10_000.125]);
+        for (axis, expected) in delta.to_array().into_iter().enumerate() {
+            let actual = camera[axis] - previous[axis];
+            assert!(
+                (actual - expected as f32).abs() < 0.0005,
+                "axis {axis}: {actual} != {expected}"
+            );
+        }
+    }
+
+    /// Crossing a wrap boundary shifts the current and previous camera uniforms together, so
+    /// the frame-to-frame difference stays the real movement rather than the wrap period.
+    #[test]
+    fn a_camera_wrap_keeps_the_previous_position_on_the_same_side_of_the_boundary() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        f.camera = DVec3::new(29_999.875, 1600.5, -1536.125);
+        f.eye = f.camera;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [29_999.875, 1600.5, -1536.125]
+        );
+        f.camera.x += 0.25;
+        f.eye = f.camera - DVec3::new(0.5, 1.0, 0.0);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[..3], [0.125, 1600.5, -1536.125]);
+        assert_eq!(
+            float(&u, "previousCameraPosition")[..3],
+            [-0.125, 1600.5, -1536.125]
+        );
+        assert_eq!(float(&u, "eyePosition")[..3], [-0.375, 1599.5, -1536.125]);
+        assert_eq!(float(&u, "eyeAltitude")[0], 1600.5);
+
+        // Walking back across the same line must not move the origin again.
+        f.camera.x -= 0.25;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[0], -0.125);
+    }
+
+    #[test]
+    fn reverse_camera_crossing_preserves_history_at_a_far_negative_wrap() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+
+        // Both world positions round to the same f32 at this distance.
+        f.camera = DVec3::new(0.5, -2000.25, -3_029_999.937_5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[2], -30_000.0 + 0.0625);
+
+        f.camera.z = -3_030_000.062_5;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        let camera = float(&u, "cameraPosition");
+        let previous = float(&u, "previousCameraPosition");
+        assert_eq!(camera[..3], [0.5, -2000.25, -0.0625]);
+        assert_eq!(previous[..3], [0.5, -2000.25, 0.0625]);
+        assert_eq!(camera[2] - previous[2], -0.125);
+        assert_eq!(int3(&u, "cameraPositionInt")[2], -3_030_001);
+        assert_eq!(int3(&u, "previousCameraPositionInt")[2], -3_030_000);
+        assert_eq!(float(&u, "cameraPositionFract")[2], 0.9375);
+        assert_eq!(float(&u, "previousCameraPositionFract")[2], 0.0625);
+    }
+
+    #[test]
+    fn only_per_axis_horizontal_teleports_over_a_thousand_blocks_snap_to_wrap_multiples() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        // Walk across +30,000 on X so X's origin sits at 30,000 while Z's stays at 0.
+        f.camera = DVec3::new(29_999.75, 1600.0, -10.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        f.camera.x = 30_000.25;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[..3], [0.25, 1600.0, -10.5]);
+
+        // Exactly 1,000 on both horizontal axes (diagonal > 1,000) and a large vertical move:
+        // neither axis exceeds 1,000, so both origins stay put.
+        f.camera += DVec3::new(-1_000.0, -3600.0, -1_000.0);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [-999.75, -2000.0, -1_010.5]
+        );
+
+        // Teleport > 1,000 on X only: X snaps back to a whole multiple of 30,000 (0), while Z
+        // moves <= 1,000 and keeps its origin.
+        f.camera += DVec3::new(-1_000.25, 0.0, -500.0);
+        f.eye = f.camera + DVec3::new(0.5, 1.0, -0.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [28_000.0, -2000.0, -1_510.5]
+        );
+        assert_eq!(
+            float(&u, "previousCameraPosition")[..3],
+            [29_000.25, -2000.0, -1_010.5]
+        );
+        assert_eq!(float(&u, "eyePosition")[..3], [28_000.5, -1999.0, -1_511.0]);
+
+        // Teleport > 1,000 on both axes: each snaps to `v - v.rem_euclid(30_000)`, keeping
+        // world-anchored pack patterns aligned to the 30,000-block grid.
+        f.camera = DVec3::new(61_210.25, -2000.0, -2_610.75);
+        f.eye = f.camera + DVec3::new(0.5, 1.0, -0.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [1_210.25, -2000.0, 27_389.25]
+        );
+        assert_eq!(
+            float(&u, "previousCameraPosition")[..3],
+            [-32_000.0, -2000.0, 28_489.5]
+        );
+        assert_eq!(
+            float(&u, "eyePosition")[..3],
+            [1_210.75, -1999.0, 27_388.75]
+        );
+        assert_eq!(int3(&u, "cameraPositionInt"), [61_210, -2000, -2_611]);
+        assert_eq!(
+            int3(&u, "previousCameraPositionInt"),
+            [28_000, -2000, -1_511]
+        );
+
+        f.camera.x += 0.125;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[0], 1_210.375);
+        assert_eq!(float(&u, "previousCameraPosition")[0], 1_210.25);
+
+        u.reset_history();
+        f.camera = DVec3::new(10.25, 64.0, -10.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[..3], [10.25, 64.0, -10.5]);
+        assert_eq!(
+            float(&u, "previousCameraPosition"),
+            float(&u, "cameraPosition")
+        );
+    }
+
     /// Iris 1.11.7 (probe pack, a world saved at game time 5073 and loaded about ten seconds
     /// before): `cloudTime` read 157.98, 160.56 and 163.11, four seconds apart. That is the
     /// clouds' drift at 0.03 blocks a tick, 5266 ticks in.
     #[test]
     fn cloud_time_is_how_far_the_clouds_drifted() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let drift = crate::clouds::drift(5266, 0.0, 256);
@@ -1824,9 +2209,109 @@ pub(super) mod initial_history_tests {
         assert_eq!(crate::clouds::drift(256 * 400 + 3, 0.25, 256), 3.25);
     }
 
+    /// `bossBattle` (spec 5.2) reaches the pack as the `int` the game classified, and a
+    /// custom uniform reading it resolves instead of reading 0 as an unknown name.
+    #[test]
+    fn boss_battle_is_the_games_int_and_resolves_in_custom_uniforms() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        let input = PackInputs {
+            boss_battle: 3,
+            ..Default::default()
+        };
+        u.update(&f, &input, [800, 450]);
+        assert_eq!(int(&u, index("bossBattle").unwrap()), 3);
+        assert!(Value::i(&[3]).read_as("bossBattle", "int"));
+        assert!(!Value::i(&[3]).read_as("bossBattle", "float"));
+        assert_eq!(zero("bossBattle").map(|v| v.n), Some(1));
+        let properties = horizon_shaders::Properties::parse(
+            "uniform.int.battle = bossBattle\n",
+            &horizon_shaders::Macros::standard(),
+        );
+        let mut custom = horizon_shaders::Custom::parse(&properties);
+        u.eval_custom(&mut custom);
+        assert!(custom.notes.is_empty(), "{:?}", custom.notes);
+        match u.values[NAMES.len()] {
+            Value::F(v) => assert_eq!(v[0], 3.0, "the custom uniform after the frame's"),
+            other => panic!("the custom uniform reads {other:?}"),
+        }
+    }
+
+    /// `lightningBoltPosition` (spec 5.2): the last bolt drawn, camera-relative in double
+    /// precision with `w` 1, and all zero when none was drawn.
+    #[test]
+    fn lightning_bolt_position_is_the_last_drawn_bolt_relative_to_the_camera() {
+        let camera = DVec3::new(1000.5, 64.5, -2000.25);
+        let bolt = |at: [f64; 3]| super::super::lightning::Bolt { at, seed: 0 };
+        assert_eq!(lightning_bolt_position(camera, &[]), [0.0; 4]);
+        assert_eq!(
+            lightning_bolt_position(camera, &[bolt([1002.5, 66.5, -1994.25])]),
+            [2.0, 2.0, 6.0, 1.0]
+        );
+        // Several drawn: the last drawn wins, as the renderer draws them in order.
+        assert_eq!(
+            lightning_bolt_position(
+                camera,
+                &[
+                    bolt([0.0, 0.0, 0.0]),
+                    bolt([999.5, 63.5, -2001.25]),
+                    bolt([1002.5, 66.5, -1994.25]),
+                ],
+            ),
+            [2.0, 2.0, 6.0, 1.0]
+        );
+    }
+
+    /// `lightningBoltPosition` reaches the pack as the `vec4` the game computed, and a custom
+    /// uniform reading it resolves instead of reading 0 as an unknown name.
+    #[test]
+    fn lightning_bolt_position_is_the_games_vec4_and_resolves_in_custom_uniforms() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        let input = PackInputs {
+            lightning_bolt_position: [2.0, -3.0, 6.0, 1.0],
+            ..Default::default()
+        };
+        u.update(&f, &input, [800, 450]);
+        assert_eq!(
+            float(&u, "lightningBoltPosition")[..4],
+            [2.0, -3.0, 6.0, 1.0]
+        );
+        assert!(Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "vec4"));
+        assert!(!Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "vec3"));
+        assert!(!Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "float"));
+        assert_eq!(zero("lightningBoltPosition").map(|v| v.n), Some(4));
+        let properties = horizon_shaders::Properties::parse(
+            "uniform.vec4.p = lightningBoltPosition\nuniform.float.w = lightningBoltPosition.w\n",
+            &horizon_shaders::Macros::standard(),
+        );
+        let mut custom = horizon_shaders::Custom::parse(&properties);
+        u.eval_custom(&mut custom);
+        assert!(custom.notes.is_empty(), "{:?}", custom.notes);
+        match u.values[NAMES.len()] {
+            Value::F(v) => assert_eq!(&v[..4], &[2.0, -3.0, 6.0, 1.0]),
+            other => panic!("the custom vec4 reads {other:?}"),
+        }
+        match u.values[NAMES.len() + 1] {
+            Value::F(v) => assert_eq!(v[0], 1.0, "the custom uniform after the vec4's"),
+            other => panic!("the custom uniform reads {other:?}"),
+        }
+        // No bolt drawn (the default): all zero, `w` included.
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "lightningBoltPosition")[..4], [0.0; 4]);
+    }
+
     #[test]
     fn the_dynamic_lights_reach_the_pack_nearest_first() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::new(
+            [800, 450],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let mut f = frame(&hud);
         let lights = [[1.0, 2.0, 3.0, 14.0], [-4.0, 0.5, 6.0, 7.0]];
         f.dynamic_lights = &lights;
@@ -1848,8 +2333,39 @@ pub(super) mod initial_history_tests {
     }
 
     #[test]
+    fn a_boats_water_patch_becomes_its_box() {
+        let vertex = |pos: [f32; 3], layer: u32| super::super::Vertex {
+            pos,
+            layer,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        // A patch 1.75 by 1 block, 0.2 thick, turned 30 degrees, at the hull's water line;
+        // a hull quad on each side of it.
+        let (c, s) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
+        let at = |x: f32, y: f32, z: f32| [2.0 + x * c - z * s, y, 3.0 + x * s + z * c];
+        let mask = super::super::WATER_MASK_OVERLAY;
+        let mut quads = vec![vertex([0.0; 3], 0); 4];
+        for y in [-1.2, -1.0] {
+            quads.extend(
+                [(0.0, 0.0), (1.75, 0.0), (1.75, 1.0), (0.0, 1.0)]
+                    .map(|(x, z)| vertex(at(x, y, z), mask)),
+            );
+        }
+        quads.extend(vec![vertex([5.0; 3], 0); 4]);
+        let boxes = water_patches(&quads);
+        assert_eq!(boxes.len(), 1);
+        let [[x, z, low, high], [ax, az, bx, bz]] = boxes[0];
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(x, 2.0) && close(z, 3.0) && close(low, -1.2) && close(high, -1.0));
+        // The edges: the 1-block one first (nearer), then the 1.75-block one.
+        assert!(close(ax, -s) && close(az, c), "{boxes:?}");
+        assert!(close(bx, 1.75 * c) && close(bz, 1.75 * s), "{boxes:?}");
+        assert!(water_patches(&quads[..4]).is_empty());
+    }
+
+    #[test]
     fn environmental_smoothing_starts_at_the_first_inputs_without_resetting_each_frame() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
@@ -1874,12 +2390,17 @@ pub(super) mod initial_history_tests {
     #[test]
     #[ignore = "requires a host GPU; run with --ignored --nocapture"]
     fn core_matrix_inputs_render_provider_values() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
         eprintln!("Core matrix GPU: {:?}", adapter.get_info());
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let hud = HudBatch::new([800, 400]);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
+        let hud = HudBatch::scratch([800, 400]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(1024.25, 100.5, -2048.75);
         f.yaw = 180.0;
@@ -1949,14 +2470,19 @@ pub(super) mod initial_history_tests {
     /// `normalMatrix` in a core-profile gbuffers program is the view's rotation; in the
     /// compatibility profile it stays zero (the issue's Iris 1.11.7 probes, #9136).
     #[test]
-    #[ignore = "requires a host GPU; run with --ignored --nocapture"]
+    #[ignore = "daily"]
     fn core_normal_matrix_renders_the_view_rotation() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
         eprintln!("Normal matrix GPU: {:?}", adapter.get_info());
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let hud = HudBatch::new([800, 400]);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
+        let hud = HudBatch::scratch([800, 400]);
         let mut f = frame(&hud);
         // Facing west (-X), level: view space looks down -Z with +X to the right (north).
         f.yaw = 90.0;
@@ -2093,6 +2619,7 @@ pub(super) mod initial_history_tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2104,7 +2631,6 @@ pub(super) mod initial_history_tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -2150,13 +2676,32 @@ pub(super) mod initial_history_tests {
         }
     }
 
+    /// The upscaler's uniforms (#16757): a window 1280×720 at Performance upscaling (ratio 2)
+    /// leaves the world 640×360, and a pack that reads it is given that size to draw at
+    /// (`screenSize`, `fsrScreenSize`), with `fsrRenderScale` 1 — the world is already
+    /// scaled, so the pack's own FSR pass scales nothing.
+    #[test]
+    fn the_upscaler_s_uniforms_tell_the_pack_the_size_it_draws_at() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut u = FrameUniforms::default();
+        u.update(&frame(&hud), &PackInputs::default(), [640, 360]);
+        assert_eq!(float(&u, "screenSize")[..2], [640.0, 360.0]);
+        assert_eq!(float(&u, "fsrScreenSize")[..2], [640.0, 360.0]);
+        assert_eq!(float(&u, "fsrRenderScale")[0], 1.0);
+        // A custom uniform checks their shapes before the first frame, at their sizes (#9086).
+        let shape = |name| zero(name).map(|v| v.n);
+        assert_eq!(shape("screenSize"), Some(2));
+        assert_eq!(shape("fsrScreenSize"), Some(2));
+        assert_eq!(shape("fsrRenderScale"), Some(1));
+    }
+
     /// Iris 1.11.7, read back exactly with a probe pack on a clear day (render distance 12,
     /// cloud range 64): fogStart 0 and fogEnd 1024 (the environmental fog, not the render
     /// distance's 172.8 to 192), fogDensity 0; composite and final programs read alphaTestRef
     /// 0.1, blockEntityId -1, fogMode 0 and fogShape -1.
     #[test]
     fn fog_and_draw_uniforms_outside_a_draw_follow_iris() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut f = frame(&hud);
         f.fog = Some(crate::fog::FogData {
             color: [0.7, 0.8, 1.0, 1.0],
@@ -2184,7 +2729,7 @@ pub(super) mod initial_history_tests {
     /// and end, a scale of 1 / (end - start), and a density of 0, not 1.
     #[test]
     fn the_compatibility_gl_fog_has_no_density() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut f = frame(&hud);
         f.fog = Some(crate::fog::FogData {
             color: [0.09, 0.24, 0.23, 1.0],
@@ -2206,7 +2751,7 @@ pub(super) mod initial_history_tests {
     /// (cylinder) where composite and final programs read 0 and -1.
     #[test]
     fn programs_that_draw_geometry_read_their_own_fog_and_centre_depth() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut u = FrameUniforms::default();
         u.update(&frame(&hud), &PackInputs::default(), [800, 450]);
         let at = |name, geometry| index_in(name, geometry).unwrap();
@@ -2229,7 +2774,7 @@ pub(super) mod initial_history_tests {
     /// centre depth 0.1 s.
     #[test]
     fn smoothed_uniforms_take_iris_half_lives() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         // A scripted clock: the next frame comes exactly `seconds` after the last, however long
@@ -2279,7 +2824,13 @@ pub(super) mod initial_history_tests {
     /// wetness reaches half the rain in 3 s instead of 60 s.
     #[test]
     fn a_pack_s_half_lives_replace_the_defaults() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::new(
+            [800, 450],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let f = frame(&hud);
         let mut u = FrameUniforms {
             half_lives: [Some(30.0), Some(10.0), None, None],
@@ -2314,7 +2865,7 @@ pub(super) mod initial_history_tests {
     /// the frame is drawn, and smoothed values are at their targets.
     #[test]
     fn a_still_frame_takes_the_world_ticks_as_its_clock() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
@@ -2349,7 +2900,7 @@ pub(super) mod initial_history_tests {
     /// A scripted clock's values reach the pack as they are, before STILL's ticks.
     #[test]
     fn a_scripted_clock_comes_before_the_still_ticks() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         for still_ticks in [None, Some(47_811)] {
             let mut u = FrameUniforms::default();
@@ -2383,7 +2934,7 @@ pub(super) mod initial_history_tests {
     /// otherwise put them at their targets.
     #[test]
     fn a_scripted_clock_moves_smoothed_values_by_its_delta() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
@@ -2426,7 +2977,7 @@ pub(super) mod initial_history_tests {
             &horizon_shaders::Macros::standard(),
         );
         let mut custom = horizon_shaders::Custom::parse(&properties);
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut run = |u: &mut FrameUniforms| -> Vec<[u32; 2]> {
@@ -2489,7 +3040,13 @@ pub(super) mod initial_history_tests {
     /// at their targets, the clock from 0; the atlas size it was given stays.
     #[test]
     fn a_reset_forgets_the_uniforms_history_and_keeps_the_pack_s_settings() {
-        let hud = HudBatch::new([16, 16]);
+        let hud = HudBatch::new(
+            [16, 16],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let mut f = frame(&hud);
         let mut uniforms = FrameUniforms {
             atlas: [256, 128],
@@ -2540,11 +3097,30 @@ pub(super) mod initial_history_tests {
         }
     }
 
+    /// `atlasSize` follows the atlas a draw binds: the shared HUD atlas for entity, hand and
+    /// sky-sprite draws, the block atlas for terrain.
+    #[test]
+    fn atlas_size_follows_the_bound_atlas() {
+        let uniforms = FrameUniforms {
+            atlas: [256, 128],
+            ..FrameUniforms::default()
+        };
+        let size = |v: Value| match v {
+            Value::I(i) => [i[0], i[1]],
+            Value::F(_) => panic!("atlasSize is an ivec2"),
+        };
+        assert_eq!(size(uniforms.atlas_size(None)), [256, 128]);
+        assert_eq!(
+            size(uniforms.atlas_size(Some([4096, 12288]))),
+            [4096, 12288]
+        );
+    }
+
     /// Iris 1.11.7 (probe pack): `ambientLight` is the dimension type's (0.1 in the Nether,
     /// 0.25 in the End), and `playerMood` and `constantMood` both the cave mood.
     #[test]
     fn ambient_light_and_mood_come_from_the_inputs() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut u = FrameUniforms::default();
         let input = PackInputs {
             ambient_light: 0.25,
@@ -2555,6 +3131,72 @@ pub(super) mod initial_history_tests {
         assert_eq!(float(&u, "ambientLight")[0], 0.25);
         assert_eq!(float(&u, "playerMood")[0], 0.0235);
         assert_eq!(float(&u, "constantMood")[0], 0.0235);
+    }
+
+    #[test]
+    fn world_look_gives_the_frames_sun_fog_and_water() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut f = frame(&hud);
+        f.sky.sun_angle = 0.0;
+        f.sky.moon_angle = 180.0;
+        f.underwater = true;
+        f.water_fog = [0.1, 0.2, 0.6];
+        let look = world_look(&f, None);
+        // Noon: the sun straight up, the moon straight down, the sun lights the frame.
+        assert!(
+            look.sun_direction.abs_diff_eq(Vec3::Y, 1e-5),
+            "{:?}",
+            look.sun_direction
+        );
+        assert!(look.moon_direction.abs_diff_eq(-Vec3::Y, 1e-5));
+        assert_eq!(look.light_direction, look.sun_direction);
+        assert_eq!(look.sun_angle, 0.25);
+        let (color, fog) = super::super::fog_uniform(&f);
+        assert_eq!((look.fog_color, look.fog), (color, fog));
+        assert!(look.underwater && !look.shader_pack);
+        assert_eq!(look.water_fog_color, [0.1, 0.2, 0.6]);
+        // A pack's sunPathRotation turns the noon sun toward -Z (north), and says a pack drew.
+        let tilted = world_look(&f, Some((30.0, 180.0)));
+        assert!(tilted.shader_pack);
+        assert!(tilted.sun_direction.z < -0.4 && tilted.sun_direction.y > 0.8);
+        assert!((tilted.sun_direction.length() - 1.0).abs() < 1e-5);
+        // A native pack's own moon (`[sky] moon_period`): its direction, and by night its light.
+        let orbit = world_look(&f, Some((0.0, 90.0)));
+        assert!(
+            orbit
+                .moon_direction
+                .abs_diff_eq(body(90.0, 0.0).normalize(), 1e-5)
+        );
+        assert_eq!(orbit.sun_direction, look.sun_direction);
+        f.sky.sun_angle = 180.0;
+        let night = world_look(&f, Some((0.0, 90.0)));
+        assert_eq!(night.light_direction, night.moon_direction);
+    }
+
+    #[test]
+    fn a_native_light_moves_in_steps_only_with_the_shadow_cache() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut f = frame(&hud);
+        let shadow = Shadow::default();
+        let at = |f: &mut Frame<'_>, sun: f32| {
+            f.sky.sun_angle = sun;
+            f.sky.moon_angle = sun + 180.0;
+            native_light(f, &shadow, f.sky.moon_angle, true)
+        };
+        f.shadow_cache = true;
+        // within one step the light holds still, so the kept shadow map stays valid
+        assert_eq!(at(&mut f, 30.01), at(&mut f, 30.12));
+        assert_ne!(at(&mut f, 30.01), at(&mut f, 30.2));
+        // on a step it is the plain light
+        assert!((at(&mut f, 30.25) - shadow_light(&f, &shadow)).length() < 1e-6);
+        // a pack whose terrain is never kept gets the plain light
+        assert!(
+            (native_light(&f, &shadow, f.sky.moon_angle, false) - shadow_light(&f, &shadow))
+                .length()
+                < 1e-6
+        );
+        f.shadow_cache = false;
+        assert_ne!(at(&mut f, 30.01), at(&mut f, 30.12));
     }
 
     pub(in crate::gfx) fn frame(hud: &HudBatch) -> Frame<'_> {
@@ -2574,12 +3216,15 @@ pub(super) mod initial_history_tests {
             bob: glam::Mat4::IDENTITY,
             spin: glam::Mat4::IDENTITY,
             sky: crate::environment::Sky::default(),
+            celestial_visibility: Default::default(),
             distance: 12.0,
             detail_distance: 12.0,
+            world_warp: None,
             depth_far: 1000.0,
             underwater: false,
             cave_culling: false,
             title: true,
+            gui_only: false,
             sky_blocked: false,
             skybox: false,
             end_sky: false,
@@ -2592,7 +3237,7 @@ pub(super) mod initial_history_tests {
             outline: Vec::new(),
             outline_after_terrain: false,
             outline_high_contrast: false,
-            pvp: Default::default(),
+            look: Default::default(),
             debug_lines: &[],
             debug_lines_on_top: &[],
             debug_crosshair: &[],
@@ -2604,6 +3249,7 @@ pub(super) mod initial_history_tests {
             static_block_entities: &[],
             visible_static_block_entity_sections: &[],
             static_block_entity_stats: crate::block_entity_render::StaticCacheFrameStats::default(),
+            still_skulls: None,
             entity_motion: &[],
             entity_motion_posed: &[],
             colored_lights: &[],
@@ -2640,6 +3286,67 @@ pub(super) mod initial_history_tests {
             post_effects: crate::post_chain::Request::none(),
         }
     }
+}
+
+/// `horizonWaterPatch<k>`'s `k`: patch `k / 2`, its corner and y range (even) or edges (odd).
+fn water_patch_index(name: &str) -> Option<usize> {
+    let k: usize = name.strip_prefix("horizonWaterPatch")?.parse().ok()?;
+    (k < 2 * horizon_shaders::WATER_PATCHES).then_some(k)
+}
+
+/// The boats' water patches among the frame's entity quads (`WATER_MASK_OVERLAY`), the first
+/// `WATER_PATCHES`, each as a camera-relative box: a corner's x and z and the patch's lowest and
+/// highest y, then its two horizontal edges from that corner. A boat rocks a little: its patch's
+/// corners are told apart in x and z within 2 cm.
+pub(super) fn water_patches(entities: &[super::Vertex]) -> Vec<[[f32; 4]; 2]> {
+    let mut out = Vec::new();
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let flush = |points: &mut Vec<[f32; 3]>, out: &mut Vec<[[f32; 4]; 2]>| {
+        if let Some(b) = patch_box(points)
+            && out.len() < horizon_shaders::WATER_PATCHES
+        {
+            out.push(b);
+        }
+        points.clear();
+    };
+    for quad in entities.as_chunks::<4>().0 {
+        if quad[0].layer & 0xffff == super::WATER_MASK_OVERLAY {
+            points.extend(quad.iter().map(|v| v.pos));
+        } else if !points.is_empty() {
+            flush(&mut points, &mut out);
+        }
+    }
+    flush(&mut points, &mut out);
+    out
+}
+
+/// A water patch's box (`water_patches`) from its corners.
+fn patch_box(points: &[[f32; 3]]) -> Option<[[f32; 4]; 2]> {
+    let first = points.first()?;
+    let (low, high) = points
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[1]), h.max(p[1])));
+    let mut corners: Vec<[f32; 2]> = Vec::new();
+    for p in points {
+        let c = [p[0], p[2]];
+        if !corners
+            .iter()
+            .any(|q| (q[0] - c[0]).abs() < 0.02 && (q[1] - c[1]).abs() < 0.02)
+        {
+            corners.push(c);
+        }
+    }
+    let origin = [first[0], first[2]];
+    let mut others: Vec<[f32; 2]> = corners.into_iter().filter(|c| *c != origin).collect();
+    if others.len() < 2 {
+        return None;
+    }
+    let distance = |c: &[f32; 2]| (c[0] - origin[0]).powi(2) + (c[1] - origin[1]).powi(2);
+    others.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    // The two nearest corners are the edges' ends; the farthest is across.
+    let edge = |c: [f32; 2]| [c[0] - origin[0], c[1] - origin[1]];
+    let (a, b) = (edge(others[0]), edge(others[1]));
+    Some([[origin[0], origin[1], low, high], [a[0], a[1], b[0], b[1]]])
 }
 
 /// `horizonDynamicLight<k>`'s `k`, for the lights `Frame::dynamic_lights` holds.

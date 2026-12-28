@@ -7,12 +7,25 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = linuxSystems ++ [ "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-    in {
-      packages = forAllSystems (pkgs:
+      forLinuxSystems = f: nixpkgs.lib.genAttrs linuxSystems (system: f nixpkgs.legacyPackages.${system});
+
+      version = "0-unstable-${builtins.substring 0 8 (self.lastModifiedDate or "19700101")}";
+      gamePackages = pkgs:
         let
-          version = "0.2.0";
+          call = pkgs.lib.callPackageWith (pkgs // packages // { inherit version; });
+          packages = {
+            horizon-engine = call ./nix/horizon-engine.nix { };
+            horizon-server = call ./nix/horizon-server.nix { };
+            horizon-prepare = call ./nix/horizon-prepare.nix { };
+            horizon-client = call ./nix/horizon-client.nix { };
+          };
+        in packages;
+    in {
+      packages = forAllSystems (pkgs: gamePackages pkgs // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+        let
           pname = "horizon-launcher";
 
           unwrapped = pkgs.rustPlatform.buildRustPackage {
@@ -24,6 +37,7 @@
             buildAndTestSubdir = "launcher";
             cargoLock = {
               lockFile = ./launcher/Cargo.lock;
+              outputHashes."gpui-fast-linux-0.1.15" = "sha256-xVFWyMcW8vorjZTVeX1QJcdI1dzKnVlycgAg2OsHxJk=";
             };
 
             nativeBuildInputs = with pkgs; [
@@ -38,6 +52,8 @@
               fontconfig
               vulkan-loader
               alsa-lib
+              udev
+              aws-lc
             ];
 
             doCheck = false;
@@ -58,7 +74,6 @@
             inherit pname version;
 
             targetPkgs = pkgs: with pkgs; [
-              # Windowing, graphics, Vulkan, Wayland, X11
               vulkan-loader
               libglvnd
               wayland
@@ -72,27 +87,22 @@
               libxrender
               libxxf86vm
 
-              # Audio, udev & dev packages for native builds
               udev
               udev.dev
               alsa-lib
               alsa-lib.dev
 
-              # Desktop integration, fonts, keyring
               fontconfig
               freetype
               dbus
               xdg-utils
               procps
 
-              # Mojang Java runtime dependencies
               zlib
               libxtst
 
-              # Gamemode support
               gamemode
 
-              # Build environment for native mods
               gcc
               glibc.dev
               pkg-config
@@ -119,7 +129,7 @@
             meta = with pkgs.lib; {
               description = "Launcher for Horizon, Minecraft: Java Edition rewritten in Rust";
               homepage = "https://playhorizon.dev";
-              license = licenses.mit;
+              license = licenses.lgpl3Plus;
               platforms = [ "x86_64-linux" "aarch64-linux" ];
               mainProgram = pname;
             };
@@ -127,14 +137,25 @@
         in {
           horizon-launcher = horizonLauncher;
           default = horizonLauncher;
-        }
+        })
       );
 
       overlays.default = final: prev: {
         horizon-launcher = self.packages.${final.stdenv.hostPlatform.system}.horizon-launcher;
+      } // gamePackages final;
+
+      nixosModules = {
+        horizon-server = import ./nix/module.nix { inherit self; };
+        default = self.nixosModules.horizon-server;
       };
 
-      devShells = forAllSystems (pkgs: {
+      checks = forAllSystems (pkgs: {
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) horizon-server horizon-prepare;
+      } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        nixos-module = pkgs.testers.runNixOSTest (import ./nix/tests/server.nix { inherit self; });
+      });
+
+      devShells = forLinuxSystems (pkgs: {
         default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
             coreutils

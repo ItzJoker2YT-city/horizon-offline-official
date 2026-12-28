@@ -28,6 +28,10 @@ struct Hub {
 }
 
 fn hub(config: Config) -> Hub {
+    hub_with_store(config, Store::open(":memory:").unwrap())
+}
+
+fn hub_with_store(config: Config, store: Store) -> Hub {
     let github = Arc::new(GitHub::default());
     let fake = github.clone();
     let filer: Arc<Filer> = Arc::new(move |issue: &Issue| {
@@ -48,7 +52,7 @@ fn hub(config: Config) -> Hub {
     let day = Arc::new(AtomicU32::new(DAY));
     let clock = day.clone();
     let app = App::with_filer(
-        Store::open(":memory:").unwrap(),
+        store,
         config,
         Box::new(move || clock.load(Ordering::SeqCst)),
         Some(filer),
@@ -75,6 +79,18 @@ impl Hub {
         self.send(
             Request::post(path)
                 .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// As `post`, counted under `ip` (the `client_ip_header` a trusted proxy sets).
+    async fn post_from(&self, path: &str, body: Value, ip: &str) -> (StatusCode, Value) {
+        self.send(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .header("cf-connecting-ip", ip)
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -260,12 +276,125 @@ async fn reports_are_rate_limited_per_address_and_capped_per_day() {
         );
     }
     assert_eq!(
-        busy.post("/hub/report", bug(9)).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
+        busy.post("/hub/report", bug(9)).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "too many today: please try again tomorrow" })
+        )
     );
     busy.day.store(DAY + 1, Ordering::SeqCst);
     assert_eq!(
         busy.post("/hub/report", bug(9)).await.0,
+        StatusCode::CREATED,
+        "a new day"
+    );
+}
+
+#[tokio::test]
+async fn queue_errors_ask_for_a_retry_and_spend_no_address_quota() {
+    // A second connection can break and repair the queue without restarting the app.
+    let path = "file:hub_queue_errors?mode=memory&cache=shared";
+    let hub = hub_with_store(
+        Config {
+            reports_per_address_per_day: 1,
+            ..config()
+        },
+        Store::open(path).unwrap(),
+    );
+    let db = rusqlite::Connection::open(path).unwrap();
+    let bug = report("Crash when opening a chest");
+    // Break the daily count, the duplicate lookup alone, then the write.
+    for sql in [
+        "ALTER TABLE hub_queue RENAME TO unavailable",
+        "ALTER TABLE unavailable RENAME TO hub_queue;
+         ALTER TABLE hub_queue RENAME COLUMN issue TO missing",
+        "ALTER TABLE hub_queue RENAME COLUMN missing TO issue;
+         CREATE TRIGGER reject BEFORE INSERT ON hub_queue
+         BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+    ] {
+        db.execute_batch(sql).unwrap();
+        assert_eq!(
+            hub.post("/hub/report", bug.clone()).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "try again later" })
+            )
+        );
+    }
+    db.execute_batch("DROP TRIGGER reject").unwrap();
+    assert_eq!(hub.post("/hub/report", bug).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_failed_claim_does_not_reject_committed_reports_or_block_later_rows() {
+    let path = "file:hub_claim_errors?mode=memory&cache=shared";
+    let hub = hub_with_store(config(), Store::open(path).unwrap());
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_claim BEFORE UPDATE ON hub_queue
+         WHEN NEW.state = 'filing' AND OLD.id = 1
+         BEGIN SELECT RAISE(ABORT, 'claim unavailable'); END",
+    )
+    .unwrap();
+    *hub.github.down.lock().unwrap() = true;
+    for title in ["Crash when opening a chest", "Crash when breaking a block"] {
+        let (status, _) = hub.post("/hub/report", report(title)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    *hub.github.down.lock().unwrap() = false;
+    hub.app.file_pending();
+    let opened = hub.github.opened.lock().unwrap();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].title.contains("breaking a block"));
+}
+
+/// One address can't use up the day's reports for everyone: past its own 3 it is refused while
+/// the day still has room, another address still gets through, and the next day it may send
+/// again. Sending the same report twice (a double click, a retry) is answered with the first
+/// one's entry and spends none of the sender's count, even at the cap.
+#[tokio::test]
+async fn one_address_cannot_use_up_the_days_reports() {
+    let hub = hub(Config {
+        hub_reports_per_day: 30,
+        reports_per_address_per_day: 3,
+        trust_proxy: true,
+        client_ip_header: Some("cf-connecting-ip".into()),
+        ..config()
+    });
+    let bug = |n: u32| report(&format!("Bug number {n}"));
+    let first = "203.0.113.1";
+    let (code, body) = hub.post_from("/hub/report", bug(0), first).await;
+    assert_eq!(code, StatusCode::CREATED);
+    let id = body["id"].clone();
+    let (code, again) = hub.post_from("/hub/report", bug(0), first).await;
+    assert_eq!(code, StatusCode::CREATED, "a resubmission");
+    assert_eq!(again["id"], id, "the first report's entry, not a new one");
+    for n in 1..3 {
+        assert_eq!(
+            hub.post_from("/hub/report", bug(n), first).await.0,
+            StatusCode::CREATED
+        );
+    }
+    assert_eq!(
+        hub.post_from("/hub/report", bug(3), first).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let (code, again) = hub.post_from("/hub/report", bug(0), first).await;
+    assert_eq!(
+        code,
+        StatusCode::CREATED,
+        "a duplicate at the cap still answers"
+    );
+    assert_eq!(again["id"], id);
+    assert_eq!(
+        hub.post_from("/hub/report", bug(3), "203.0.113.2").await.0,
+        StatusCode::CREATED,
+        "another address, while the day has room"
+    );
+    assert_eq!(hub.github.opened.lock().unwrap().len(), 4);
+    hub.day.store(DAY + 1, Ordering::SeqCst);
+    assert_eq!(
+        hub.post_from("/hub/report", bug(4), first).await.0,
         StatusCode::CREATED,
         "a new day"
     );
@@ -329,4 +458,143 @@ async fn the_website_may_post_from_the_browser() {
     );
     assert_eq!(header("access-control-allow-methods"), "POST");
     assert_eq!(header("access-control-allow-headers"), "content-type");
+}
+
+#[test]
+fn cancelling_the_http_waiter_does_not_abandon_the_claim() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tokio::runtime::Builder;
+
+    for refused in [false, true] {
+        let (started, ready) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let attempts = Arc::new(AtomicU32::new(0));
+        let counted = attempts.clone();
+        let filer: Arc<Filer> = Arc::new(move |_| {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                started.send(()).unwrap();
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                if refused {
+                    return Err("GitHub answered 502".into());
+                }
+            }
+            Ok(format!(
+                "https://github.com/horizon-rust/horizon/issues/{attempt}"
+            ))
+        });
+        let hub = Arc::new(Hub {
+            app: App::with_filer(
+                Store::open(":memory:").unwrap(),
+                config(),
+                Box::new(|| DAY),
+                Some(filer),
+            ),
+            github: Arc::default(),
+            day: Arc::new(AtomicU32::new(DAY)),
+        });
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let bug = || report("Crash when opening a chest");
+        let client = hub.clone();
+        let waiter = runtime.spawn(async move { client.post("/hub/report", bug()).await });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (code, pending) = runtime.block_on(hub.post("/hub/report", bug()));
+        assert_eq!(code, StatusCode::ACCEPTED);
+        waiter.abort();
+        assert!(runtime.block_on(waiter).unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        // Runtime shutdown joins detached blocking work before we try upkeep.
+        drop(runtime);
+
+        hub.app.file_pending();
+        let expected = if refused { 2 } else { 1 };
+        assert_eq!(attempts.load(Ordering::SeqCst), expected);
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let (code, again) = runtime.block_on(hub.post("/hub/report", bug()));
+        assert_eq!(code, StatusCode::CREATED);
+        assert_eq!(again["id"], pending["id"]);
+        assert_eq!(
+            again["issue"],
+            format!("https://github.com/horizon-rust/horizon/issues/{expected}")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_sent_twice_while_github_is_slow_opens_one_issue() {
+    use std::sync::mpsc;
+    // GitHub takes its time: the filer says it started, then waits to be let go.
+    let (started, has_started) = mpsc::channel::<()>();
+    let (let_go, wait) = mpsc::channel::<()>();
+    let (started, wait) = (Mutex::new(started), Mutex::new(wait));
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = calls.clone();
+    let filer: Arc<Filer> = Arc::new(move |_: &Issue| {
+        let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        started.lock().unwrap().send(()).unwrap();
+        wait.lock().unwrap().recv().unwrap();
+        Ok(format!(
+            "https://github.com/horizon-rust/horizon/issues/{}",
+            1000 + n
+        ))
+    });
+    let app = App::with_filer(
+        Store::open(":memory:").unwrap(),
+        config(),
+        Box::new(|| DAY),
+        Some(filer),
+    );
+    let hub = Hub {
+        app: app.clone(),
+        github: Arc::default(),
+        day: Arc::new(AtomicU32::new(DAY)),
+    };
+    let body = report("Crash when opening a chest");
+    let first = {
+        let app = app.clone();
+        let body = body.clone();
+        tokio::spawn(async move {
+            Hub {
+                app,
+                github: Arc::default(),
+                day: Arc::new(AtomicU32::new(DAY)),
+            }
+            .post("/hub/report", body)
+            .await
+        })
+    };
+    tokio::task::spawn_blocking(move || has_started.recv().unwrap())
+        .await
+        .unwrap();
+    // The same form again while the first waits on GitHub, and the upkeep's round: neither files.
+    let (code, second) = hub.post("/hub/report", body).await;
+    assert_eq!(
+        (code, &second["issue"]),
+        (StatusCode::ACCEPTED, &Value::Null)
+    );
+    let upkeep = app.clone();
+    tokio::task::spawn_blocking(move || upkeep.file_pending())
+        .await
+        .unwrap();
+    let_go.send(()).unwrap();
+    let (code, first) = first.await.unwrap();
+    assert_eq!(code, StatusCode::CREATED);
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one issue for one report");
+    // Once opened, the form sent again answers with that issue.
+    let (code, again) = hub
+        .post("/hub/report", report("Crash when opening a chest"))
+        .await;
+    assert_eq!(
+        (code, &again["issue"]),
+        (StatusCode::CREATED, &first["issue"])
+    );
 }

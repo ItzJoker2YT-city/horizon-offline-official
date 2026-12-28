@@ -2,7 +2,9 @@
 
 <!-- Generated from launcher/src/cli.rs by cli_tools::markdown(); a test fails when this file is out of date. Update it with: HORIZON_WRITE_DOCS=1 cargo test --manifest-path launcher/Cargo.toml the_launcher_reference -->
 
-Every command of `horizon-launcher`, and the tool `horizon-launcher mcp` offers for it. A tool's arguments are the command's, in snake_case. A tool runs the command with `--json` and returns what it printed. The tools that change the player's things for good need `confirm: true`. The tools that send something or reach other people say "only when the player asks". The game's own tools, `game_*`, are in [horizon-ctl-commands.md](horizon-ctl-commands.md). With No AI on, `mcp` and `agent-config` are hidden and refuse; every other command stays. See [agent-control.md](agent-control.md#no-ai).
+Every command of `horizon-launcher`, and the tool `horizon-launcher mcp` offers for it. A tool's arguments are the command's, in snake_case. A tool runs the command with `--json` and returns what it printed. The tools that change the player's things for good need `confirm: true`. The tools that send something or reach other people say "only when the player asks". The game's own tools, `game_*`, are in [horizon-ctl-commands.md](horizon-ctl-commands.md). For unsigned developer installations only, `HORIZON_LAUNCHER_DEVELOPER_OFFLINE=1` enables account-free Play. Only the exact value `1` enables it. The installed base must have persisted developer provenance, and the selected game must advertise `--developer-single-player` through `--launch-api`; older games must be rebuilt and reinstalled. Signed releases, Nightlies and their native descendants keep the account check. This mode supplies no session, blocks normal external connections and LAN hosting, and preserves managed launch leases, instance settings and unsigned labels. It is not a sandbox for native mods. If the game says a folder isn't registered by the launcher, start it with Play from the same launcher data directory, with the intended instance and installed version (`horizon-launcher play --instance <instance> --version <tag>`).
+
+With No AI on, `mcp` and `agent-config` are hidden and refuse; every other command stays. See [agent-control.md](agent-control.md#no-ai).
 
 ## `horizon-launcher completions`
 
@@ -34,6 +36,21 @@ Download and install a release (a tag such as v2026.10.13, or "latest").
 
 MCP: `install`.
 
+## `horizon-launcher developer-install`
+
+Install a local unsigned developer build from a trusted checkout.
+
+    horizon-launcher developer-install --program <PROGRAM> --trust-unsigned <CHECKOUT>
+
+- `CHECKOUT`: The trusted clean Horizon checkout to package
+- `--program`: The real horizon-client executable built from that committed checkout
+- `--trust-unsigned`: Allow executing this checkout's build code and unsigned game with your rights
+
+Example: horizon-launcher developer-install CHECKOUT --program CHECKOUT/target/debug/horizon-client --trust-unsigned
+This executes the checkout's build code and an unsigned game with your rights. Trust both before continuing.
+
+MCP: none: the player's switch.
+
 ## `horizon-launcher remove`
 
 Remove an installed version.
@@ -46,12 +63,19 @@ MCP: `remove`, needs `confirm: true`.
 
 ## `horizon-launcher import-build`
 
-Install a game program you have, such as a horizon-client built on your fork's Actions, as its own version on an installed release or Nightly's game files, and select it. Nothing signed it: it runs with your rights, and updates never replace it.
+Install a game program you have, such as a horizon-client built on your fork's Actions, as its own version on an installed base's game files, and select it. A local unsigned developer base is allowed only when explicitly selected or named with --version. Nothing signed it: it runs with your rights, and updates never replace it.
 
     horizon-launcher import-build <PATH>
 
 - `PATH`: The program (horizon-client, horizon-client.exe on Windows), or a zip holding it
+- `--version`: The installed base whose game files it plays with (default: the selected usable base, else the newest release or Nightly; developer bases need explicit selection)
 - `--trust-unsigned`: You picked this build yourself and trust it with full access to this computer
+
+The program must match this computer's executable format and carry the exact `horizon-game-executable;`
+identity signature embedded by ordinary and launcher-generated games. It carries no mod API level or build id,
+and is not a signature of authenticity. Unmarked programs are refused.
+Linux imports must be 64-bit little-endian ELF builds for the launcher's architecture (x86_64 or aarch64);
+optional emulation of a different architecture is not detected.
 
 MCP: none: the player's switch.
 
@@ -72,6 +96,8 @@ Start the client (offline without a signed-in Microsoft account).
 
     horizon-launcher play
 
+- `--allow-jar-downloads`: Allow missing original Java asset/data jars to be downloaded from Modrinth
+- `--version`: Installed version to play (default: instance version)
 - `--instance`: The instance to play (its name or id; default: the selected one). A Java instance starts its Minecraft: Java Edition, downloaded with its Java the first time
 - `--world`: Open or create this world (a folder under saves) at once
 - `--creative`: Creative mode for a new world
@@ -80,7 +106,7 @@ Start the client (offline without a signed-in Microsoft account).
 - `--arg`: An extra argument for the game, passed through as-is (repeatable), for example --server-thread
 - `--account`: Play this launch as this signed-in account (its name or UUID), without changing the one `account select` picked: several games can play as several accounts at once
 
-MCP: `play`, then the `game_*` tools.
+MCP: `play` (its `arg` needs `confirm: true`), then the `game_*` tools.
 
 ## `horizon-launcher server`
 
@@ -88,35 +114,54 @@ Run a dedicated server here; type commands into its console.
 
     horizon-launcher server
 
+- `--allow-jar-downloads`: Allow missing original Java asset/data jars to be downloaded from Modrinth
 - `--dir`: The server's folder (default: the one the launcher uses)
+- `--version`
 - `--accept-eula`: Agree to the Minecraft EULA (https://aka.ms/MinecraftEULA)
 
 MCP: `server`, `server_command`, `server_log`, `server_stop`.
 
-## `horizon-launcher native-cache`
+## `horizon-launcher storage`
 
-Show the native compilation cache's size and limit as JSON. Installed games and saves are never removed; builds must be idle.
+Show disposable storage by category as JSON. Builds must be idle.
 
-    horizon-launcher native-cache
+    horizon-launcher storage
 
-- `--clear`: Clear only fast/release compiler outputs. The next changed build recompiles
+- `--clear`: Request cleanup of build-files, prebuilt-games, spare-game-builds, rust-compiler, other-caches or all rows; game-accessible caches refuse cleanup without enforceable lifetime exclusion
 
-MCP: `native_cache`.
+MCP: `storage`.
+
+## `horizon-launcher native-lock`
+
+Generate the registry-only Cargo.lock for one native mod, without executing mod code.
+
+    horizon-launcher native-lock <FOLDER>
+
+- `FOLDER`
+- `--update-lock`: Explicitly replace an existing lock with newly resolved registry pins
+
+MCP: `native_lock`.
 
 ## `horizon-launcher native-build`
 
-Native mods (docs/native-mods.md): compile mixin bundles on the Horizon revision they pin, else the one the instance plays, with the launcher's own Rust, as the version the instance then plays. Not sandboxed: the mods' code runs with your rights.
+Native mods (docs/modding/src/how-to/native-mods.md): compile flat Rust mod projects against the instance's exact Horizon source revision with the launcher's own Rust, as the version the instance then plays. Not sandboxed: the mods' code runs with your rights.
 
     horizon-launcher native-build [FOLDER]
 
-- `FOLDER`: A mod folder (horizon-mixin.toml, or an unpacked .hnmod), or a folder of them (default: the native mods installed and turned on in the instance)
-- `--server-output`: Export mode: build a standalone dedicated-server engine into this folder instead of an instance's build. Needs a mod FOLDER; no instance is read or changed, and no launcher config is written
+- `--sync-internals`: Discover internal uses through compiler diagnostics. Prints resolved declarations as JSON for cargo horizon-mod internals sync; never installs or selects a game
+- `--catalog`
+- `--catalog-output`: Copy discovery catalogs into this caller-owned empty directory
+- `FOLDER`: A mod folder (horizon-mod.toml with [native], Cargo.toml and src/), or a folder of them (default: the native mods installed and turned on in the instance). Server exports also read wasm internals declarations from .hmod packages directly in this folder
+- `--server-output`: Export a standalone dedicated server from FOLDER. Approval stays with the launcher and does not travel with the export
+- `--allow-jar-downloads`: Allow exact-hash jar downloads into the local cache for the server export; jar bytes are never included in the exported folder
 - `--instance`: The instance whose installed native mods to build, and which then plays the build (default: the selected one)
-- `--update`: Move to the newest installed release or Nightly instead of the Horizon the instance plays (a full rebuild)
-- `--trust-native-code`: You read the mods' source and trust it with full access to this computer
-- `--allow-version-mismatch`: Build mods made for different Horizon versions together anyway, on the newest of them
-- `--ignore-pins`: Build every mod on the commit of the version the build starts from, even the mods that pin another Horizon commit (they may not apply or compile there)
-- `--profile` (performance, dev, release): The build profile: performance (the default: incremental, quick to rebuild), dev (quickest to rebuild a mod, slow game) or release (thin LTO: slowest to build, slightly faster game). Default: the native-profile setting
+- `--version`: The installed version whose game files the build reuses, and whose commit it builds on when no mod pins one (default: the one the instance plays, so a rebuild stays on its Horizon)
+- `--update`: Move to the newest installed release or Nightly instead of the Horizon the instance plays (rebuilds the mods for that pinned SDK)
+- `--trust-native-code`: Approve this group of sources and resolved dependencies until they change. Revoke in Settings > Storage
+- `--profile` (optimized): Native mods use the pinned SDK's optimized compilation settings. The game is never rebuilt by a mod build
+- `--back-up-worlds`: When a mod this build can't use was saved into the instance's worlds, back those worlds up (into the game folder's backups/) and build without it. Without this the build stops and names the worlds, leaving the instance as it is
+- `--timings`: Write Cargo's HTML build timing report and print its retained path (registry builds)
+- `--verbose`: Stream filtered compiler and Cargo diagnostics live to stderr
 
 MCP: none: the player's switch.
 
@@ -132,7 +177,7 @@ MCP: `notes`.
 
 ## `horizon-launcher links`
 
-Show the Discord, sponsor and website links.
+Show the website, roadmap and documentation links.
 
     horizon-launcher links
 
@@ -166,19 +211,9 @@ Renew an account's session now, even when its access token is still fresh.
 
 MCP: `account_refresh`.
 
-## `horizon-launcher account session`
-
-Renew an account's session for a game already running: prints the read-once session file it hands over (`--json`: {"session_file"} or {"authentication"} when it can't).
-
-    horizon-launcher account session <WHO>
-
-- `WHO`
-
-MCP: none: the game's own session handoff.
-
 ## `horizon-launcher account sign-out`
 
-Sign out: the account's tokens leave the keychain (and the secrets file, where it kept them).
+Sign out and remove this account's tokens from the launcher's secrets file on macOS or its credential store on other systems.
 
     horizon-launcher account sign-out <WHO>
 
@@ -188,48 +223,13 @@ MCP: `account_sign_out`, needs `confirm: true`.
 
 ## `horizon-launcher account select`
 
-Play as this account, or as one of your offline names.
+Play as this account.
 
     horizon-launcher account select <WHO>
 
 - `WHO`
 
 MCP: `account_select`.
-
-## `horizon-launcher account offline`
-
-Play offline (LAN, offline-mode servers) beside a signed-in account that owns the game: as NAME (kept to switch back to; 3 to 16 letters, digits or _), or as the name the game made up.
-
-    horizon-launcher account offline [NAME]
-
-- `NAME`
-
-MCP: `account_offline`.
-
-## `horizon-launcher account forget-offline`
-
-Forget one of your offline names; its skin and cape go with it.
-
-    horizon-launcher account forget-offline <NAME>
-
-- `NAME`
-
-MCP: `account_forget_offline`.
-
-## `horizon-launcher account skin`
-
-Show or set an offline name's skin and cape: a 64x64 (or 64x32) skin PNG, a 64x32 cape PNG, the model. Kept by the launcher and given to the game when that name plays.
-
-    horizon-launcher account skin <NAME> [FILE]
-
-- `NAME`
-- `FILE`: The skin's PNG
-- `--model`: classic or slim arms
-- `--cape`: The cape's PNG
-- `--no-skin`: Back to the default skin
-- `--no-cape`: Take the cape off
-
-MCP: `account_skin`.
 
 ## `horizon-launcher settings`
 
@@ -240,7 +240,7 @@ Show the launcher's settings, or set one (the Settings page): selected-version T
 - `KEY` (selected-version, minecraft-dir, minecraft-jar, server-dir, install-new-versions, prune-old-versions, keep-versions, opening-animation, game-architecture, proxy, while-playing, language, accent, background, native-profile, native-cache-gib)
 - `VALUE`: The new value (with KEY)
 
-MCP: `settings`.
+MCP: `settings`, needs `confirm: true` to change `proxy`, `custom-cert-path`, `minecraft-dir`, `server-dir`.
 
 ## `horizon-launcher game-args`
 
@@ -250,7 +250,7 @@ Show or set the extra arguments the game starts with (for example --server-threa
 
 - `ARGS`: Omit to show the current arguments
 
-MCP: `game_args`.
+MCP: `game_args`, needs `confirm: true`.
 
 ## `horizon-launcher share-log`
 
@@ -274,12 +274,13 @@ MCP: `unshare_log`, needs `confirm: true`.
 
 ## `horizon-launcher logs`
 
-Print the end of the game's log (logs/latest.log in the game folder), or its newest crash report.
+Print the end of the game's log (logs/latest.log in the game folder), its newest crash report, or the launcher's local log.
 
     horizon-launcher logs
 
-- `--lines`: How many lines of latest.log
+- `--lines`: How many lines of the log
 - `--crash`: The newest crash report instead
+- `--launcher`: The scrubbed launcher log instead
 
 MCP: `logs`.
 
@@ -293,6 +294,14 @@ Look for a newer Horizon release and launcher, and install them.
 
 MCP: `update`.
 
+## `horizon-launcher dist-reset`
+
+Drop Horizon's saved releases and registry lists (and a damaged roles file), then fetch them again. This lowers the rollback floor to what the hosts serve now.
+
+    horizon-launcher dist-reset
+
+MCP: `dist_reset`.
+
 ## `horizon-launcher desktop-entry`
 
 Linux: put Horizon in the applications menu (an entry and the icon, under $XDG_DATA_HOME), or take it out with --remove.
@@ -302,6 +311,27 @@ Linux: put Horizon in the applications menu (an entry and the icon, under $XDG_D
 - `--remove`: Remove the entry and the icon, and stop adding them back
 
 MCP: `desktop_entry`.
+
+## `horizon-launcher cli-path`
+
+macOS: put the launcher's command line tool on your PATH (a link in ~/.local/bin and one line in your shell's startup file), or take it off with --remove.
+
+    horizon-launcher cli-path
+
+- `--remove`: Remove the link and the PATH line, and stop adding them back
+
+MCP: none: it writes the player's shell profile.
+
+## `horizon-launcher bug-report`
+
+Write a bug report to a file you attach to the issue by hand; nothing is sent (docs/telemetry.md).
+
+    horizon-launcher bug-report <TEXT>
+
+- `TEXT`
+- `--log`: Add the end of the game's log (names and worlds hidden, without chat)
+
+MCP: `bug_report`.
 
 ## `horizon-launcher data status`
 
@@ -424,7 +454,7 @@ A Java instance's Java: its own Java home or the automatic pick, memory and JVM 
 - `--args`: Extra JVM arguments (one string; "" clears them)
 - `--window`: The game window's size, as 1280x720; "default" goes back to the game's own
 
-MCP: `instance_java`.
+MCP: `instance_java`, needs `confirm: true`.
 
 ## `horizon-launcher instance loader`
 
@@ -434,6 +464,7 @@ A Java instance's mod loader: fabric, quilt, forge or neoforge, or none. --list 
 
 - `INSTANCE`
 - `LOADER`
+- `--version`: The loader's version (default: its newest stable one)
 - `--list`: List the loader's versions for the instance's Minecraft instead
 
 MCP: `instance_loader`.
@@ -451,13 +482,21 @@ MCP: `instance_rename`.
 
 ## `horizon-launcher instance delete`
 
-Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance stays.
+Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance is only taken off the list, once you have another: its worlds stay on disk, and `instance restore` brings it back.
 
     horizon-launcher instance delete <INSTANCE>
 
 - `INSTANCE`
 
-MCP: `instance_delete`.
+MCP: `instance_delete`, needs `confirm: true`.
+
+## `horizon-launcher instance restore`
+
+Put Horizon's own instance back on the list after it was removed, with its worlds, version, name and launch options.
+
+    horizon-launcher instance restore
+
+MCP: `instance_restore`.
 
 ## `horizon-launcher instance icon`
 
@@ -498,12 +537,14 @@ Keep an instance on one installed Horizon version, or "latest" to follow updates
     horizon-launcher instance version <INSTANCE> <VERSION>
 
 - `INSTANCE`
+- `VERSION`
+- `--without-failed`: With "latest": when a mod's version that fits the new build can't be installed, go on without that mod instead of staying
 
 MCP: `instance_version`.
 
 ## `horizon-launcher instance export`
 
-Export an instance (or a port) to share: its settings, packs, Horizon mods and the worlds named, as a .mrpack (resource packs from Modrinth listed by download) or a zip. Never logs, screenshots or account data; worlds go without their per-player files.
+Export an instance (or a port) to share: its settings, packs, Horizon mods and the worlds named, as a .mrpack (resource packs from Modrinth listed by download) or a zip. Never logs, screenshots or account data; worlds go without their per-player files. The saved Multiplayer server list, including its addresses, is also included.
 
     horizon-launcher instance export [INSTANCE]
 
@@ -811,6 +852,7 @@ Get the jars of what this computer can port and carry them over.
 
 - `PACK`: The pack's folder name, as list shows it
 - `--from`: A folder with your own jars (an installed instance, a downloads folder)
+- `--version`: The installed version the ports are for (default: the selected one)
 
 MCP: `modpack_port`.
 
@@ -821,6 +863,8 @@ Play a ported pack as its own profile.
     horizon-launcher modpack play <PACK>
 
 - `PACK`
+- `--allow-jar-downloads`: Allow missing original Java asset/data jars to be downloaded from Modrinth
+- `--version`
 
 MCP: `modpack_play`.
 
@@ -846,7 +890,7 @@ MCP: `mods_list`.
 
 ## `horizon-launcher mods search`
 
-Search for packs Horizon loads, or for what a Java instance runs (made for its Minecraft version and loader).
+Search for packs Horizon loads, or for what a Java instance runs (made for its Minecraft version and loader). On Modrinth, '#slug' or '#id' finds that one project, unlisted ones too.
 
     horizon-launcher mods search [TEXT]...
 
@@ -880,6 +924,7 @@ Install a pack and what it needs into an instance, by its id or slug (checksums 
 - `--world`: Install the project's data pack into this world of the instance (its name or folder)
 - `--instance`: The instance (default: the selected one)
 - `--everything`: Allow a version made for another Minecraft version
+- `--go-back`: Allow replacing an installed mod of Horizon's registry by an older version, when only that one fits this Horizon version (worlds can lose what the newer one added)
 - `--source` (modrinth, curseforge, horizon)
 
 MCP: `mods_install`.
@@ -898,7 +943,7 @@ MCP: `mods_update`.
 
 ## `horizon-launcher mods add-github`
 
-Install a native mod from a GitHub link (docs/native-mods.md, "Install from GitHub"): https://github.com/OWNER/REPO (its latest release, else its default branch), .../releases/tag/TAG, .../tree/REF or .../commit/SHA. Resolved to an exact release file or commit, checked like a registry mod. NOT reviewed by the Horizon registry.
+Install a native mod from a GitHub link (docs/modding/src/how-to/native-mods.md, "Install from GitHub"): https://github.com/OWNER/REPO (its latest release, else its default branch), .../releases/tag/TAG, .../tree/REF or .../commit/SHA. Resolved to an exact release file or commit, checked like a registry mod. NOT reviewed by the Horizon registry.
 
     horizon-launcher mods add-github <URL>
 
@@ -906,7 +951,7 @@ Install a native mod from a GitHub link (docs/native-mods.md, "Install from GitH
 - `--mod`: The mod to install when the link holds several
 - `--all`: Install every mod the link holds
 - `--instance`: The instance (default: the selected one)
-- `--trust-native-code`: You read the mod's source (the link printed) and trust it with full access to this computer
+- `--trust-native-code`: Allow native code for this install (remembered; revoke in Settings, Storage)
 
 MCP: none: the player's switch.
 
@@ -919,7 +964,7 @@ Look for newer versions of the native mods installed from GitHub (the latest rel
 - `ID`: One mod (default: all of them)
 - `--check`: Only say what is newer
 - `--instance`: The instance (default: the selected one)
-- `--trust-native-code`: You read the new source and trust it with full access to this computer
+- `--trust-native-code`: Allow native code for this install (remembered; revoke in Settings, Storage)
 
 MCP: none: the player's switch.
 
@@ -936,7 +981,7 @@ MCP: `mods_remove`, needs `confirm: true`.
 
 ## `horizon-launcher mods enable`
 
-Turn on a mod the browser installed (horizon-mods.txt, as the game's Options > Mods does; in a Java instance, its file loses `.disabled`).
+Turn on a mod the browser installed (horizon-mods.txt; the game's Mods screen has no switch; in a Java instance, its file loses `.disabled`).
 
     horizon-launcher mods enable <PROJECT>
 
@@ -1003,6 +1048,7 @@ Create a server; with no options it is a new world, survival, normal, 10 players
 - `--open`: Let anyone in (no whitelist)
 - `--offline`: Do not check players' Minecraft accounts (offline mode: anyone can use any name)
 - `--player`: Who may join (repeatable); the first becomes an operator
+- `--version`: The installed version whose programs and game files servers use, if none are set up yet
 - `--accept-eula`: Agree to the Minecraft EULA (https://aka.ms/MinecraftEULA)
 
 MCP: `servers_create`, only when the player asks.
@@ -1012,6 +1058,8 @@ MCP: `servers_create`, only when the player asks.
 Copy an installed, prepared version's programs and game files for the servers (again).
 
     horizon-launcher servers set-up
+
+- `--version`
 
 MCP: `servers_set_up`.
 
@@ -1024,7 +1072,7 @@ Run a horizon-server command on a server, for example: servers run "My server" -
 - `SERVER`: The server's name or folder
 - `ARGS`
 
-MCP: `servers_run`.
+MCP: `servers_run`, needs `confirm: true` unless it runs `status`, `players`, `backups`, `logs`.
 
 ## `horizon-launcher servers forget`
 

@@ -9,13 +9,14 @@ use super::{
     terrain::{TerrainBlockStates, TerrainChunk, TerrainError},
 };
 use crate::{
+    chunk::replace::SectionRows,
     fluid::FluidKind,
     heightmap::{HeightmapState, HeightmapType},
     registry::BlockStateId,
     tick_data::TickKind,
 };
 use horizon_core::{
-    position::BlockPos,
+    position::{BlockPos, ChunkPos},
     ticks::{
         ProtoChunkTicks, ScheduledTick, TickPriority, TickTypeId, WorldGenTickAccess,
         WorldGenTickContainers,
@@ -67,6 +68,10 @@ pub struct TerrainRegion<'r, B: TerrainBlockStates> {
     next_tick_order: i64,
     block_queries: Option<RegionBlockQueries>,
     world_seed: Option<i64>,
+    dimension: Option<String>,
+    /// `schedule_block_tick`'s recent states and their blocks' default states
+    /// (the registry resolves those by name).
+    tick_defaults: Vec<(BlockStateId, BlockStateId)>,
 }
 /// Where each chunk of a region sits in its list: a grid over the chunks'
 /// bounding box while it is small (the usual square of neighbours), else a
@@ -115,7 +120,9 @@ impl ChunkIndex {
             cells,
         })
     }
-    #[inline]
+    /// Forced: every block read and write of a generation region asks, and
+    /// left to itself the compiler calls it.
+    #[inline(always)]
     fn get(&self, x: i32, z: i32) -> Option<usize> {
         match self {
             Self::Grid {
@@ -170,6 +177,8 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
             next_tick_order: 0,
             block_queries: None,
             world_seed: None,
+            dimension: None,
+            tick_defaults: Vec::new(),
             min_y,
             height,
             generation: WorldGenerationContext::with_generator(
@@ -199,6 +208,11 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
     /// Supply the world seed (WorldGenLevel.getSeed) for seed-derived features.
     pub fn with_world_seed(mut self, seed: i64) -> Self {
         self.world_seed = Some(seed);
+        self
+    }
+    /// Supply the dimension id (`minecraft:overworld`) for features that query it.
+    pub fn with_dimension(mut self, dimension: impl Into<String>) -> Self {
+        self.dimension = Some(dimension.into());
         self
     }
     /// Supply the owning world's current time and region-local next tick order.
@@ -265,6 +279,56 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
     pub fn block(&self, [x, y, z]: [i32; 3]) -> Result<BlockStateId, RegionError> {
         Ok(self.chunk(x >> 4, z >> 4)?.block(x, y, z))
     }
+    /// `PlacementContext::replace_section_rows` in the chunks that may be written.
+    pub(crate) fn replace_rows(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        rows: &[[u32; 32]],
+        can_write: impl Fn(ChunkPos) -> bool,
+        choose: &mut dyn FnMut(BlockStateId) -> Option<BlockStateId>,
+    ) -> Result<bool, RegionError> {
+        // The columns of `rows` any block is marked in, along X and Z.
+        let (mut along_x, mut along_z) = (0u32, 0u32);
+        for layer in rows {
+            for (z, &row) in layer.iter().enumerate() {
+                along_x |= row;
+                along_z |= u32::from(row != 0) << z;
+            }
+        }
+        let chunks = |from: i32, marked: u32| {
+            (from >> 4..=from.wrapping_add(31) >> 4)
+                .filter(move |chunk| shifted(marked, from - (chunk << 4)) != 0)
+        };
+        let mut replaced = false;
+        for chunk_x in chunks(x, along_x) {
+            for chunk_z in chunks(z, along_z) {
+                if !can_write(ChunkPos::new(chunk_x, chunk_z)) {
+                    continue;
+                }
+                let chunk = self.chunk_mut(chunk_x, chunk_z)?;
+                let mut left = rows;
+                let mut y = y;
+                while !left.is_empty() {
+                    let (here, above) = left.split_at(left.len().min((16 - (y & 15)) as usize));
+                    let mut section: SectionRows = [[0; 16]; 16];
+                    for (layer, into) in here.iter().zip(&mut section[(y & 15) as usize..]) {
+                        for (local_z, into) in into.iter_mut().enumerate() {
+                            let at = (chunk_z << 4) + local_z as i32 - z;
+                            if let Some(&row) = layer.get(at as usize) {
+                                *into = shifted(row, x - (chunk_x << 4));
+                            }
+                        }
+                    }
+                    if section != [[0; 16]; 16] {
+                        replaced |= chunk.replace_rows(y, &section, &mut *choose)?;
+                    }
+                    y += here.len() as i32;
+                    left = above;
+                }
+            }
+        }
+        Ok(replaced)
+    }
     /// `FeatureWorld::scan_column` within one chunk's column.
     pub fn scan_column(
         &self,
@@ -330,6 +394,9 @@ impl<B: TerrainBlockStates> WorldGenTickContainers for RegionTickContainers<'_, 
     }
 }
 impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        self.chunks.first().map(|chunk| chunk.registry())
+    }
     fn fluid_state(
         &mut self,
         position: [i32; 3],
@@ -375,14 +442,25 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
         block: BlockStateId,
         delay: i32,
     ) -> Result<(), PlacementQueryError> {
-        let registry = self.chunks[0].registry();
-        let state = registry
-            .state(block)
-            .ok_or(RegionError::InvalidTickState(block))?;
-        // Default state IDs provide one identity per block, separate from fluids.
-        let block = registry
-            .default_state(&state.name)
-            .ok_or(RegionError::InvalidTickState(block))?;
+        let known = self.tick_defaults.iter().find(|(s, _)| *s == block);
+        let block = match known {
+            Some(&(_, default)) => default,
+            None => {
+                let registry = self.chunks[0].registry();
+                let state = registry
+                    .state(block)
+                    .ok_or(RegionError::InvalidTickState(block))?;
+                // Default state IDs provide one identity per block, separate from fluids.
+                let default = registry
+                    .default_state(&state.name)
+                    .ok_or(RegionError::InvalidTickState(block))?;
+                if self.tick_defaults.len() >= 16 {
+                    self.tick_defaults.clear();
+                }
+                self.tick_defaults.push((block, default));
+                default
+            }
+        };
         self.request_tick(TickKind::Block, position, TickTypeId(block.0), delay)
             .map_err(Into::into)
     }
@@ -392,8 +470,13 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
         fluid: FluidKind,
         delay: i32,
     ) -> Result<(), PlacementQueryError> {
-        self.request_tick(TickKind::Fluid, position, TickTypeId(fluid as u32), delay)
-            .map_err(Into::into)
+        self.request_tick(
+            TickKind::Fluid,
+            position,
+            TickTypeId(fluid.tick_type_id()),
+            delay,
+        )
+        .map_err(Into::into)
     }
 
     fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
@@ -401,6 +484,11 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
     }
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.world_seed.ok_or(PlacementQueryError::Unavailable)
+    }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.dimension
+            .as_deref()
+            .ok_or(PlacementQueryError::Unavailable)
     }
 
     fn mark_postprocessing(&mut self, [x, y, z]: [i32; 3]) -> Result<(), PlacementQueryError> {
@@ -539,6 +627,9 @@ impl<'r, B: TerrainBlockStates, F> PlacementContext for TerrainFeatureAccess<'_,
 where
     F: FnMut(&mut TerrainRegion<'r, B>, [i32; 3], BlockStateId, i32) -> Result<bool, RegionError>,
 {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        self.region.block_registry()
+    }
     fn destroy_block_without_entity(
         &mut self,
         position: [i32; 3],
@@ -632,6 +723,9 @@ where
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.region.world_seed()
     }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.region.dimension()
+    }
 
     fn mark_postprocessing(&mut self, position: [i32; 3]) -> Result<(), PlacementQueryError> {
         self.region.mark_postprocessing(position)
@@ -679,5 +773,12 @@ where
         flags: i32,
     ) -> Result<bool, Self::Error> {
         self.write_block(position, state, flags)
+    }
+}
+/// The bits of `row`, whose bit 0 is block `from` of a chunk, that lie in that chunk.
+fn shifted(row: u32, from: i32) -> u16 {
+    match from {
+        0.. => (u64::from(row) << from) as u16,
+        _ => (u64::from(row) >> -from) as u16,
     }
 }
