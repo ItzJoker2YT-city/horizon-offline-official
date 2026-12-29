@@ -1,4 +1,4 @@
-﻿//! Everything that is not UI: GitHub, installs, resource preparation, the game's processes and
+//! Everything that is not UI: GitHub, installs, resource preparation, the game's processes and
 //! updates. The GUI, the CLI and the MCP server all go through this module. Functions here
 //! block; the GUI runs them on threads and reads their messages.
 use crate::download_retry::Failure as DownloadFailure;
@@ -19,13 +19,13 @@ use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
 
 /// Authority for game, launcher and native SDK release reads on this fork.
 pub const REPO: &str = "horizon-rust/horizon";
-pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
-/// OFFLINE: the repository this launcher updates ITSELF from — this project's own releases, so an
-/// update keeps the offline patch (Horizon's own release replaces this build with the official
-/// launcher, whose account gate is what the offline patch removes). Game versions and every other
-/// read still come from [`REPO`].
-pub const LAUNCHER_UPDATES_REPO: &str = "ItzJoker2YT-city/horizon-offline-official";
-/// The players' page on connecting an AI agent (the website's docs/agents.md).
+
+/// Where a crash is reported.
+pub fn issues_url() -> String {
+    horizon_addresses::ISSUES.to_owned()
+}
+pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
+/// The players' page on connecting an AI agent (https://playhorizon.dev/docs/agents).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
 /// tag it builds (no version-bump commits); other builds say Cargo.toml's.
@@ -907,68 +907,9 @@ fn game_releases_with(
     out
 }
 
-/// The launcher releases in `list` (the newest 100 releases). Game releases come out several times
-/// a day, so the newest launcher release can be older than all of those: then the newest
-/// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
-/// public release).
-/// OFFLINE: the launcher-update feed ignores the game list (Horizon's repo) and reads this
-/// project's own releases instead, so every update this launcher offers keeps the offline
-/// patch ([`LAUNCHER_UPDATES_REPO`]).
-fn launcher_releases_in(_list: &serde_json::Value) -> Vec<Release> {
-    let list = crate::github::json(&format!(
-        "https://api.github.com/repos/{LAUNCHER_UPDATES_REPO}/releases?per_page=100"
-    ));
-    launcher_releases_in_with(&list.unwrap_or_else(|_| serde_json::json!([])), |url| {
-        crate::github::json(&url)
-    })
-}
-
-fn launcher_releases_in_with(
-    list: &serde_json::Value,
-    json: impl Fn(String) -> Result<serde_json::Value, String>,
-) -> Vec<Release> {
-    let found = parse_releases(list, launcher_asset(), is_launcher_tag);
-    if found.iter().any(|r| r.asset.is_some()) {
-        return found;
-    }
-    // OFFLINE: the fallback hunt for a launcher release also happens here, not on Horizon's repo.
-    let api = format!("https://api.github.com/repos/{LAUNCHER_UPDATES_REPO}");
-    let mut tags = Vec::new();
-    for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX] {
-        // Every `launcher@` tag is newer than every `launcher-v` one: those only when there is none.
-        if tags.is_empty() {
-            if let Ok(refs) = json(format!("{api}/git/matching-refs/tags/{prefix}")) {
-                tags = newest_launcher_tags(&refs);
-            }
-        }
-    }
-    for tag in tags.into_iter().take(3) {
-        if let Ok(release) = json(format!("{api}/releases/tags/{tag}")) {
-            let one = parse_releases(
-                &serde_json::json!([release]),
-                launcher_asset(),
-                is_launcher_tag,
-            );
-            if one.iter().any(|r| r.asset.is_some()) {
-                return one;
-            }
-        }
-    }
-    found
-}
-
-/// The launcher tags in GitHub's matching-refs answer, newest first.
-fn newest_launcher_tags(refs: &serde_json::Value) -> Vec<String> {
-    let mut tags: Vec<String> = refs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
-        .filter(|t| is_launcher_tag(t))
-        .map(String::from)
-        .collect();
-    tags.sort_by(|a, b| compare_versions(b, a));
-    tags
+/// The launcher releases in `list`.
+fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+    parse_releases(list, launcher_asset(), is_launcher_tag)
 }
 
 /// The newest Horizon release that has a build for this platform.
@@ -1319,58 +1260,16 @@ fn newest_first(tags: &mut [String], published: impl Fn(&str) -> Option<String>)
             (release_order(t), when, t.clone())
         })
         .collect();
-    tags.sort_by(|a, b| compare_versions(b, a));
-    tags
-}
-
-/// A small release file (its checksums or their signature), whole; None when it has none.
-pub(crate) fn fetch_small(url: &str) -> Result<Option<Vec<u8>>, String> {
-    let response = match get(url) {
-        Ok(response) => response,
-        Err(e) if e.ends_with("answered 404") => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(1 << 20)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("Download interrupted: {e}"))?;
-    Ok(Some(body))
-}
-
-/// The SHA-256 the release's signed checksums give for `asset`, or why it must not be installed.
-/// OFFLINE: `repo` says which repository serves the release — the game's releases from [`REPO`],
-/// a launcher update from [`LAUNCHER_UPDATES_REPO`] — where its SHA256SUMS and SHA256SUMS.sig sit.
-fn signed_digest(repo: &str, tag: &str, asset: &str) -> Result<String, String> {
-    crate::signed::digest(
-        repo,
-        tag,
-        asset,
-        &horizon_release_sign::trusted_keys(),
-        fetch_small,
-    )
-}
-
-/// Downloads `url` into `to`; the file is kept only if its SHA-256 is `sha256`, the signed (or
-/// pinned) one. A `size` of 0 takes the server's Content-Length for the progress.
-pub(crate) fn download(
-    url: &str,
-    size: u64,
-    sha256: &str,
-    to: &Path,
-    progress: &impl Fn(f32),
-) -> Result<(), String> {
-    let response = get(url)?;
-    let size = match size {
-        0 => response
-            .header("Content-Length")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0),
-        n => n,
-    };
-    let name = url.rsplit('/').next().unwrap_or(url);
-    save_checked(response.into_reader(), size, name, sha256, to, progress)
+    keyed.sort_by(|a, b| b.cmp(a));
+    let told_apart = keyed.windows(2).all(|w| {
+        !(matches!(w[0].0, ReleaseOrder::Nightly(_))
+            && w[0].0 == w[1].0
+            && (w[0].1.is_none() || w[1].1.is_none()))
+    });
+    for (slot, (_, _, tag)) in tags.iter_mut().zip(keyed) {
+        *slot = tag;
+    }
+    told_apart
 }
 
 /// Saves `reader` as `to` once all of it has arrived and its SHA-256 is `sha256`: until then it
@@ -2789,34 +2688,6 @@ fn download_for_owner(
     }
 }
 
-/// The owner gate's answer without its refusal: Mojang's files are public, so they download
-/// with or without an owning account (what SKlauncher's offline download does). The gate is
-/// still asked, so a signed-in owner's sign-in is renewed and, with one, named in the log.
-fn download_public(
-    pins: &sources::Pins,
-    dir: &Path,
-    fetch: sources::Fetch,
-    log: &dyn Fn(String),
-) -> Result<(), String> {
-    let mut accounts = account::Accounts::load();
-    let owner = match account::launch(
-        &account::Endpoints::live(),
-        account::client_id().as_deref(),
-        account::store(),
-        &mut accounts,
-    ) {
-        Ok(account::Launch {
-            owner: Some((owner, _)),
-            ..
-        }) => Some(owner.name),
-        _ => None,
-    };
-    if let Err(e) = accounts.save() {
-        log(format!("Horizon: the accounts are not saved: {e}"));
-    }
-    mojang_files(pins, dir, fetch, log, owner.as_deref())
-}
-
 /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
 /// Horizon's own game folder, in the official launcher's layout, for an account that owns the
 /// game (asked again now). Returns that folder.
@@ -2929,40 +2800,6 @@ pub fn java_game(
     )
 }
 
-/// The shared download of Mojang's public files (what is already there and whole is kept).
-/// With an owner, the log and the error name it; without, they say the download needed no
-/// owning account.
-fn mojang_files(
-    pins: &sources::Pins,
-    dir: &Path,
-    fetch: sources::Fetch,
-    log: &dyn Fn(String),
-    owner: Option<&str>,
-) -> Result<(), String> {
-    let v = &pins.version;
-    let os = match sources::Os::current() {
-        sources::Os::Linux => "linux",
-        sources::Os::MacOs => "osx",
-        sources::Os::Windows => "windows",
-    };
-    match owner {
-        Some(name) => log(format!(
-            "{name} owns Minecraft: downloading {v} from Mojang"
-        )),
-        None => log(format!(
-            "Downloading {v} from Mojang without an owning account: its files are public"
-        )),
-    };
-    mojang::download(pins, dir, os, 8, fetch, &mojang::CANCEL, log).map_err(|e| match owner {
-        Some(name) => {
-            format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
-        }
-        None => format!(
-            "\n  • Horizon tried to download {v} from Mojang without an owning account, but: {e}"
-        ),
-    })
-}
-
 /// What [`download_for_owner`] does with the owner gate's answer: Mojang's files only for its
 /// `owner`, an account the services said owns the game just now.
 fn download_for(
@@ -2979,7 +2816,20 @@ fn download_for(
         Ok(account::Launch {
             owner: Some((owner, _)),
             ..
-        }) => mojang_files(pins, dir, fetch, log, Some(&owner.name)),
+        }) => {
+            let name = owner.name;
+            log(format!(
+                "{name} owns Minecraft: downloading {v} from Mojang"
+            ));
+            let os = match sources::Os::current() {
+                sources::Os::Linux => "linux",
+                sources::Os::MacOs => "osx",
+                sources::Os::Windows => "windows",
+            };
+             mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log).map_err(|e| {
+                 format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
+             })
+        }
         // An owner by its last answer, who can't be asked now.
         Ok(pass) => Err(format!(
             "\n  • Downloading {v} from Mojang needs your Microsoft account, which could not be \
@@ -3107,9 +2957,7 @@ pub enum MinecraftFrom {
     /// Horizon's own pinned store (downloaded/reused from Mojang) when a signed-in account
     /// verifiably owns the game; otherwise the player's own install (any launcher's).
     Install,
-    /// Mojang's public files ("Download Minecraft files"): no owning account needed, as in
-    /// SKlauncher's offline download; a signed-in owner is named in the log when the gate
-    /// still says so.
+    /// Mojang, for the signed-in account that owns the game ("Download and prepare").
     Mojang,
 }
 
@@ -3177,7 +3025,7 @@ fn preparer(
     MOJANG_OFFERED.store(false, std::sync::atomic::Ordering::Relaxed);
     let version = game_version(tag);
     let dir = version_dir(tag);
-    let reused = horizon_prepare::artifacts::reuse_imported(&dir, &|line| log(line.to_string()))?;
+    let reused = prepare::artifacts::reuse_imported(&dir, &|line| log(line.to_string()))?;
     // A chosen jar file stands for the folder it is in.
     let chosen = match minecraft.is_file() {
         true => minecraft.parent().unwrap_or(minecraft).to_path_buf(),
@@ -3196,40 +3044,43 @@ fn preparer(
                 .map(|f| sources::known_folders(sources::Os::current(), &f))
                 .unwrap_or_default(),
         );
-        let fetch = |url: &str| -> Result<Vec<u8>, String> {
-            let mut body = Vec::new();
-            get(url)?
-                .into_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| e.to_string())?;
-            Ok(body)
-        };
-        let linked = data_dir().join("linked-minecraft");
-        // Mojang's files are public, so the download needs no owning account (what
-        // SKlauncher's offline download does); a signed-in owner is named in the log when
-        // the gate still says so. What is already there and whole is kept.
-        if from == MinecraftFrom::Mojang {
-            download_public(&pins, &own, &fetch, log)
-                .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
-            own
-        } else {
-            let resolved = if minecraft.is_file() {
-                sources::from_jar(minecraft, &pins, &linked, &fetch, log)
-            } else {
-                sources::resolve(minecraft, &pins, &known, &linked, &fetch, log)
-            };
-            if reused {
-                assets_folder(resolved, &chosen, &version, log)
-            } else {
-                match resolved? {
-                    sources::Resolved::Folder(dir) => dir,
-                    sources::Resolved::NotFound(checked) => {
-                        let not_found = sources::not_found(&version, &checked, minecraft);
-                        download_for_owner(&pins, &own, &fetch, log).map_err(|e| not_found + &e)?;
-                        own
-                    }
+        let fetch = |url: &str| crate::downloads::install_metadata_with(url, cancel);
+        let linked = data_dir().join(sources::LINKED);
+        // This fork: a jar the player picked themselves is used as it is, checked against the
+        // pin, instead of looking through the launchers' folders.
+        if minecraft.is_file() {
+            match sources::from_jar(minecraft, &pins, &linked, &fetch, log)? {
+                sources::Resolved::Folder(dir) => dir,
+                sources::Resolved::NotFound(checked, incomplete) => {
+                    return Err(incomplete_or_not_found(
+                        &pins.version,
+                        &checked,
+                        minecraft,
+                        incomplete,
+                        &"the jar you chose",
+                    ));
                 }
             }
+        } else {
+            // Reused game files need only the assets: a folder missing libraries still has them.
+            // Otherwise a library this version already imported needn't be in the folder.
+            let imported = prepare::artifacts::Lock::read(&dir).map(|lock| lock.directory);
+            let whole = imported.as_ref().ok().filter(|_| !reused);
+            prepare_minecraft_dir(
+                &PrepareMinecraft {
+                    chosen: minecraft,
+                    own: &own,
+                    known: &known,
+                    linked: &linked,
+                    pins: &pins,
+                    whole: whole.map(PathBuf::as_path),
+                    reused,
+                    from,
+                },
+                &fetch,
+                &|pins, dir, fetch, log| download_for_owner(pins, dir, fetch, cancel, log),
+                log,
+            )?
         }
     };
     let manifest = minecraft
@@ -4502,8 +4353,14 @@ pub fn ready(tag: &str) -> Result<(), NotReady> {
     }
 }
 
-/// The client's command, once its resources are prepared. Without an account, or with a sign-in
-/// that can't be renewed (no network, expired), the game starts offline.
+/// [`ready`], its refusal as the command line words it.
+pub fn need_prepared(tag: &str) -> Result<(), String> {
+    ready(tag).map_err(String::from)
+}
+
+/// The client's command, once the owner gate lets it start and its resources are prepared. Past
+/// the gate, a sign-in that can't be renewed (no network, expired) still lets the game start,
+/// offline.
 pub fn client(tag: &str) -> Result<Command, String> {
     client_as(tag, None)
 }
@@ -5563,11 +5420,9 @@ pub fn stage_update(
     {
         return Ok(None);
     }
-    let sha256 = signed_digest(
-        LAUNCHER_UPDATES_REPO,
-        &release.tag,
-        launcher_asset().unwrap_or_default(),
-    )?;
+    let asset = launcher_asset().unwrap_or_default();
+    let (pinned, proof) =
+        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
     PendingUpdate::prepare(&work, |stage| {
@@ -5874,282 +5729,8 @@ pub use game_start::{
     take_late_stop, Launched, RunFolder, Started,
 };
 
-/// The launcher's appearance, as the player picks it in Settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Appearance {
-    #[default]
-    Dark,
-    Light,
-    /// Follow the system's light or dark.
-    System,
-}
-
-/// What the launcher's window does while the game runs, as the player picks it in Settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WhilePlaying {
-    /// The window stays where it is.
-    #[default]
-    Stay,
-    /// The window goes to the Dock or the taskbar, and comes back when the game closes.
-    Minimize,
-    /// The launcher hides (macOS only: elsewhere it minimises), and comes back when the game
-    /// closes.
-    Hide,
-}
-
-impl WhilePlaying {
-    pub const ALL: [WhilePlaying; 3] = [Self::Stay, Self::Minimize, Self::Hide];
-
-    /// Its name in `settings.json` and on the command line.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Stay => "stay",
-            Self::Minimize => "minimize",
-            Self::Hide => "hide",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        let name = name.trim().to_ascii_lowercase();
-        let name = match name.as_str() {
-            "minimise" => "minimize",
-            "keep" | "open" | "off" => "stay",
-            n => n,
-        };
-        Self::ALL.into_iter().find(|w| w.name() == name)
-    }
-
-    /// What this computer does for it: only macOS can hide a whole app.
-    pub fn here(self) -> Self {
-        match self {
-            Self::Hide if !cfg!(target_os = "macos") => Self::Minimize,
-            w => w,
-        }
-    }
-}
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub struct Settings {
-    pub selected: Option<String>,
-    /// Game asset architecture. Auto preserves the launcher's process-architecture behavior.
-    #[serde(default)]
-    pub game_architecture: GameArchitecture,
-    /// The instance Play starts (`instances`), by id. Unset means Horizon, the game's home.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
-    pub minecraft_dir: Option<PathBuf>,
-    /// A Minecraft client jar the player picked themselves: preparing uses it instead of
-    /// looking through the launchers' folders.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub minecraft_jar: Option<PathBuf>,
-    pub server_dir: Option<PathBuf>,
-    /// Unset means on: only a player who turned it off has `false` here. 0.1.1 wrote its
-    /// `auto_install` (off by default) for everyone, so this is a new key and that one is ignored.
-    #[serde(default)]
-    pub install_new_versions: Option<bool>,
-    /// Unset means on: after an install the launcher deletes the release versions nothing needs
-    /// (`prune_old_versions`). Only a player who turned it off has `false` here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prune_old_versions: Option<bool>,
-    /// How many of the newest release versions pruning keeps. Unset means [`KEEP_NEWEST`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keep_versions: Option<usize>,
-    /// Off by default, so the opening animation shows unless the player turns it off.
-    #[serde(default)]
-    pub skip_opening: bool,
-    /// Linux: whether the launcher keeps its entry in the applications menu (`desktop`). Unset
-    /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop_entry: Option<bool>,
-    /// Extra arguments for the game's command line, as one line (see [`split_args`]). Empty by
-    /// default. Appended after the launcher's own arguments, so they can add to or override them.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub game_args: String,
-    /// The HTTP proxy every download goes through (`proxy`), such as `http://127.0.0.1:7890`.
-    /// Unset means none: the environment's `HTTPS_PROXY` and `HTTP_PROXY` apply instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy: Option<String>,
-    /// Dark, Light, or the system's: the launcher's look. Dark by default.
-    #[serde(default)]
-    pub appearance: Appearance,
-    /// The player has read what the "I'm playing" ping holds (`telemetry::PING`): on the
-    /// first-run question, or on the Play page once if they answered that before it existed.
-    #[serde(default)]
-    pub ping_notice_seen: bool,
-    /// The player without an account that owns the game has read, once, why the launcher needs
-    /// one now (the owner gate's screen).
-    #[serde(default)]
-    pub owner_notice_seen: bool,
-    /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
-    /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
-    #[serde(default)]
-    pub partner_seen_secs: u64,
-    /// The player hid a partner banner: the sidebar's card and the Servers page's banner are both gone for good.
-    #[serde(default)]
-    pub partner_hidden: bool,
-    /// What the window does while the game runs. Stays by default.
-    #[serde(default)]
-    pub while_playing: WhilePlaying,
-    /// The accent colour on top of the appearance (`themes::Accent`). Horizon's violet by default.
-    #[serde(default)]
-    pub accent: crate::themes::Accent,
-    /// How much white the glass look's plates take, in percent (the mockup's Glass, 0 to 16).
-    /// Unset is the mockup's 6.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub glass: Option<f32>,
-    /// How much the glass look's plates blur the scene behind them, in px (0 to 48). Unset is
-    /// the mockup's 24.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blur: Option<f32>,
-    /// The launcher theme (`themes::theme`): its sky behind the light appearance. Unset is
-    /// Horizon's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<String>,
-    /// The cheaper scene for older computers (a lower-resolution sky, a box blur, the scene
-    /// following the mouse less often and resizes baked in the background). Unset is off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub performance: Option<bool>,
-    /// Home's background: a picture the player picked, kept in the data folder under this name
-    /// (`themes::keep_background`). Unset shows Horizon's landscape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<String>,
-    /// The window's language. Unset follows the system's (`i18n::Language::system`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<crate::i18n::Language>,
-    /// The player has read the notice before the first native mod (`native_status::NOTICE`).
-    /// Native mods are always on: an older file's `native_mods` switch is ignored.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub native_mods_noticed: bool,
-    /// The profile native builds compile with (`native_mods::Profile::chosen`); none is the
-    /// default, or the release's own while `native_release` is on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_profile: Option<crate::native_mods::Profile>,
-    /// Combined fast/release compilation cache limit in GiB. Unset is 30; zero disables
-    /// automatic cleanup. Installed native versions and player data are not this cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_cache_gib: Option<u64>,
-    /// An older file's switch for the release profile, read when `native_profile` is unset.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub native_release: bool,
-    /// Developer options (hidden: seven clicks on the sidebar's launcher version reveal them):
-    /// offline names play without an account that owns the game, in the window only
-    /// (`account::Accounts::play_as_with`, `account::launch_for_game`). Never a download: the game still
-    /// comes from the player's own install. Off by default, and absent from the file while off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub dev_offline: bool,
-}
-
-impl Settings {
-    pub fn load() -> Self {
-        Self::parse(&fs::read_to_string(data_dir().join("settings.json")).unwrap_or_default())
-    }
-    pub fn parse(text: &str) -> Self {
-        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
-            return Self::default();
-        };
-        if let Some(fields) = value.as_object_mut() {
-            // An appearance from a newer launcher is Dark, not a reason to lose every setting.
-            if fields
-                .get("appearance")
-                .is_some_and(|a| serde_json::from_value::<Appearance>(a.clone()).is_err())
-            {
-                fields.remove("appearance");
-            }
-            if fields
-                .get("while_playing")
-                .is_some_and(|w| serde_json::from_value::<WhilePlaying>(w.clone()).is_err())
-            {
-                fields.remove("while_playing");
-            }
-            if fields
-                .get("game_architecture")
-                .is_some_and(|a| serde_json::from_value::<GameArchitecture>(a.clone()).is_err())
-            {
-                fields.remove("game_architecture");
-            }
-            if fields.get("accent").is_some_and(|a| {
-                serde_json::from_value::<crate::themes::Accent>(a.clone()).is_err()
-            }) {
-                fields.remove("accent");
-            }
-            // A glass or blur that isn't a number is the default, not a reason to lose the rest.
-            for key in ["glass", "blur"] {
-                if fields.get(key).is_some_and(|v| !v.is_number()) {
-                    fields.remove(key);
-                }
-            }
-            // A language this launcher doesn't have yet follows the system's.
-            if fields.get("language").is_some_and(|l| {
-                serde_json::from_value::<Option<crate::i18n::Language>>(l.clone()).is_err()
-            }) {
-                fields.remove("language");
-            }
-        }
-        serde_json::from_value(value).unwrap_or_default()
-    }
-    /// Whether the launcher keeps its entry in the applications menu (Linux).
-    pub fn desktop_entry(&self) -> bool {
-        self.desktop_entry.unwrap_or(true)
-    }
-    /// The window's language: the one picked, else the system's.
-    pub fn language(&self) -> crate::i18n::Language {
-        self.language.unwrap_or_else(crate::i18n::Language::system)
-    }
-    /// Whether new Horizon versions are installed automatically.
-    pub fn auto_install(&self) -> bool {
-        self.install_new_versions.unwrap_or(true)
-    }
-    /// Whether old versions are deleted after an install.
-    pub fn auto_prune(&self) -> bool {
-        self.prune_old_versions.unwrap_or(true)
-    }
-    /// The plates' white as a fraction (0 to 0.16): [`glass`](Self::glass) in percent.
-    pub fn glass_tint(&self) -> f32 {
-        self.glass
-            .filter(|v| v.is_finite())
-            .map_or(horizon_theme::glass::TINT, |v| v.clamp(0., 16.) / 100.)
-    }
-    /// The plates' blur in px (0 to 48).
-    pub fn glass_blur(&self) -> f32 {
-        self.blur
-            .filter(|v| v.is_finite())
-            .map_or(horizon_theme::glass::BLUR, |v| v.clamp(0., 48.))
-    }
-    /// Whether the cheaper scene is on ([`performance`](Self::performance)).
-    pub fn performance(&self) -> bool {
-        self.performance.unwrap_or(false)
-    }
-    /// How many of the newest release versions pruning keeps: at least the newest.
-    pub fn keep_newest(&self) -> usize {
-        self.keep_versions.unwrap_or(KEEP_NEWEST).max(1)
-    }
-    pub fn save(&self) -> Result<(), String> {
-        // The window and background jobs share the process's temporary file.
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // A write that stops halfway leaves settings.json unreadable, and `load` answers
-        // defaults for it: the file is replaced only once it is whole.
-        let dir = data_dir();
-        let path = dir.join("settings.json");
-        let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
-        let json =
-            serde_json::to_vec_pretty(self).map_err(|e| format!("{}: {e}", path.display()))?;
-        let written = fs::create_dir_all(&dir)
-            .and_then(|()| fs::write(&tmp, json))
-            .and_then(|()| fs::rename(&tmp, &path));
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", path.display()));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[path = "backend/release_loading_tests.rs"]
-mod release_loading_tests;
+mod settings;
+pub use settings::{Appearance, Settings, WhilePlaying};
 
 #[cfg(test)]
 #[path = "backend/java_tests.rs"]
@@ -6934,56 +6515,9 @@ mod tests {
         }
     }
 
-    /// [#6009](https://github.com/horizon-rust/horizon/issues/6009): with a Cyrillic user name the
-    /// build folder is a real ASCII folder of ProgramData's (not a short name of the data folder,
-    /// which rustc resolves back to the Cyrillic one), its own for each data folder.
-    #[test]
-    fn a_cyrillic_data_folder_builds_in_an_ascii_folder_of_its_own() {
-        let pavlo = Path::new(r"C:\Users\Кириченко Павло\AppData\Roaming\horizon-launcher");
-        let other = Path::new(r"C:\Users\Олена\AppData\Roaming\horizon-launcher");
-        let public = PathBuf::from(if cfg!(windows) { r"D:\Data" } else { "/data" });
-        let dir = ascii_build_dir(pavlo, Some(public.clone()));
-        assert!(ascii(&dir), "{}", dir.display());
-        assert_eq!(dir.parent(), Some(public.as_path()));
-        let name = dir.file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.starts_with("horizon-launcher-") && name.len() == 25,
-            "{name}"
-        );
-        assert_eq!(dir, ascii_build_dir(pavlo, Some(public.clone())), "stable");
-        assert_ne!(dir, ascii_build_dir(other, Some(public)), "one per user");
-        // %ProgramData% unset, relative or itself not ASCII: C:\ProgramData.
-        let default = PathBuf::from(r"C:\ProgramData");
-        for pd in [None, Some("ProgramData".into()), Some(r"C:\Дані".into())] {
-            let dir = ascii_build_dir(pavlo, pd);
-            assert_eq!(dir.parent(), Some(default.as_path()));
-            assert!(ascii(&dir));
-        }
-    }
-
-    /// The game program's mod API level is its mark's; a program from before the mark (0.2.68
-    /// and older) or none at all serves level 0.
-    #[test]
-    fn a_game_program_says_its_mod_api_level() {
-        let dir = std::env::temp_dir().join(format!("horizon-api-level-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let marked = dir.join("marked");
-        let mut program = b"\x7fELF code code".to_vec();
-        program.extend_from_slice(b"horizon-mod-api-level:0007;");
-        fs::write(&marked, &program).unwrap();
-        let old = dir.join("old");
-        fs::write(&old, b"\x7fELF code without a mark").unwrap();
-        assert_eq!(program_mod_api_level(&marked), 7);
-        assert_eq!(program_mod_api_level(&old), 0);
-        assert_eq!(program_mod_api_level(&dir.join("missing")), 0);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The strict gate's answer decides [`download_for`]: Mojang's game files (client jar,
-    /// libraries, assets) are fetched only for an account the services said owns the game —
-    /// never without one, and never past the gate by the developer option
-    /// (`Settings::dev_offline`), whose pass has no owner. The no-owner download goes through
-    /// [`download_public`] instead, which the gate never refuses.
+    /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
+    /// account the services said owns the game: never without one, and never past the gate by
+    /// the developer option (`Settings::dev_offline`), whose pass has no owner.
     #[test]
     fn mojang_downloads_only_for_an_owner() {
         let dir = std::env::temp_dir().join(format!("horizon-owner-only-{}", std::process::id()));
@@ -7066,9 +6600,8 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
 
-        // In the sources: the one call that downloads the game is in `mojang_files`, reached
-        // through the strict gate's answer (`download_for`) or the no-owner download
-        // (`download_public`). Game-file hosts appear nowhere else.
+        // In the sources: one call downloads the game, in `download_for`, and the only caller
+        // of that asks the strict gate. Game-file hosts appear nowhere else.
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.clone()];
         let mut sources = Vec::new();
@@ -7099,13 +6632,8 @@ mod tests {
             let start = backend.find(&format!("\nfn {f}(")).unwrap();
             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
         };
-        // The public files download once, through `mojang_files`, with or without an owner.
-        assert!(body("mojang_files").contains("mojang::download("));
-        assert!(body("download_for").contains("mojang_files("));
-        assert!(body("download_public").contains("mojang_files("));
-        assert!(body("download_public").contains("account::launch("));
-        assert!(!body("download_public").contains("launch_for_game("));
-        assert!(body("download_for_owner").contains("account::launch("));
+        assert!(body("download_for").contains("mojang::download_http("));
+        assert!(body("download_for_owner").contains("account::launch_fresh("));
         assert!(!body("download_for_owner").contains("launch_for_game("));
         // `download_for` is defined once and called once, by `download_for_owner`.
         assert_eq!(backend.matches("download_for(").count(), 2);
@@ -7650,6 +7178,29 @@ pub fn {f}("
         let update = launcher_update_from(&releases, "launcher@0.28.0").unwrap();
         assert_eq!(update.tag, "launcher@0.29.0");
         assert!(update.asset.unwrap().0.ends_with(arm));
+    }
+
+    /// Every asset a launcher looks for is one the release workflows build, sign and publish.
+    #[test]
+    fn game_platform_assets_are_published() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |path: &str| fs::read_to_string(repo.join(path)).unwrap();
+        let build = read(".github/workflows/game-build.yml");
+        let nightly = read(".github/workflows/nightly-build.yml");
+        for (os, arch, game, _launcher_asset) in PLATFORMS {
+            assert!(
+                build.contains(&format!("asset: {game}")),
+                "game-build.yml builds no {game}"
+            );
+            // Signed (SHA256SUMS), then published. Windows ARM64's and, for a snapshot, Intel
+            // macOS's build may fail without holding the release, so both steps name them again.
+            let named = nightly.matches(&format!("dist/{game}")).count();
+            let optional = matches!((os, arch), ("windows", "aarch64") | ("macos", "x86_64"));
+            assert!(
+                named == 2 || (optional && named > 2),
+                "nightly-build.yml must sign and publish {game} ({os} {arch})"
+            );
+        }
     }
 
     #[test]

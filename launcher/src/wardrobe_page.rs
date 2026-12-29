@@ -1,8 +1,7 @@
 //! The Wardrobe page (top bar, between Servers and Versions), in the glass look, shown when the
 //! cosmetics service has a founder set to show (`horizon_launcher::shop`, `watch_shop`), or with
 //! `HORIZON_COSMETICS=1`: the signed-in Microsoft account's skin wearing its items in 3D
-//! (`viewer`: drag to turn, scroll to zoom, a hovered card tries its item on), or an
-//! offline name's trying the whole catalogue on (no account to prove, so nothing syncs), a
+//! (`viewer`: drag to turn, scroll to zoom, a hovered card tries its item on), a
 //! row per slot, what the account owns for the chosen slot, the purchase history, one plain button
 //! to the Shop tab ("Get more cosmetics"; `shop.rs`: browsing, prices, the
 //! basket and the founder claim, paid on the website; "Claim for free" where Paddle doesn't sell:
@@ -19,9 +18,7 @@ use crate::glass_ui as ui;
 use gpui::RenderImage;
 use horizon_cosmetics::prefs::{self, Others, Prefs};
 use horizon_cosmetics::{Item, Slot, Texture};
-use horizon_launcher::wardrobe::{
-    Catalogue, Change, ClaimState, Error, Me, Saved, Service, Session,
-};
+use horizon_launcher::wardrobe::{Catalogue, Change, ClaimState, Error, Saved, Service, Session};
 use horizon_theme::glass::{fill, ink, radius};
 use servers_page::Field;
 use std::collections::HashMap;
@@ -36,10 +33,6 @@ pub(super) use shop::Shop;
 use viewer::{Outfit, Viewer};
 /// How long a line like "Equipped Founder Visor." stays.
 const TOAST: Duration = Duration::from_secs(4);
-
-/// Before an offline name's pseudo uuid (`offline_account`): nothing that starts with it signed
-/// in with Microsoft, and the page never sends what starts with it to the cosmetics service.
-const OFFLINE_PREFIX: &str = "offline-";
 
 /// The slots a row each, with their names. Name tags have no model; launcher themes are free in
 /// Settings, not worn.
@@ -68,8 +61,7 @@ enum Status {
 }
 
 pub(super) struct Wardrobe {
-    /// The account it is for: a Microsoft one by uuid, or an offline name's pseudo uuid
-    /// ([`OFFLINE_PREFIX`], never on the service).
+    /// The Microsoft account it is for.
     uuid: String,
     saved: Saved,
     items: HashMap<String, Arc<Item>>,
@@ -131,39 +123,13 @@ fn skin(account: &account::Account, resources: &std::path::Path) -> Option<(Arc<
     })
 }
 
-/// A stand-in account for an offline name: no Mojang profile to prove, no session to sign in.
-/// Its `uuid` starts with [`OFFLINE_PREFIX`], which the page keeps away from the service; its
-/// outfit is kept on disk like an account's, so it survives the launcher.
-fn offline_account(name: &str) -> account::Account {
-    account::Account {
-        uuid: format!("{OFFLINE_PREFIX}{name}"),
-        name: name.to_owned(),
-        skin: None,
-        cape: None,
+/// Whether two skins are the same picture and arms.
+fn same_skin(a: &Option<(Arc<Texture>, bool)>, b: &Option<(Arc<Texture>, bool)>) -> bool {
+    match (a, b) {
+        (Some((a, x)), Some((b, y))) => x == y && a.rgba == b.rgba,
+        (None, None) => true,
+        _ => false,
     }
-}
-
-/// An offline name's skin as the preview takes it: from the skins folder, 64×64 only (older
-/// 64×32 skins and names without one show a plain figure).
-fn offline_skin(name: &str, look: &horizon_launcher::skins::Look) -> Option<(Arc<Texture>, bool)> {
-    if !look.skin {
-        return None;
-    }
-    let (path, _) = horizon_launcher::skins::files(&horizon_launcher::skins::dir(), name);
-    let image = std::fs::read(path)
-        .ok()
-        .and_then(|png| image::load_from_memory(&png).ok())?
-        .to_rgba8();
-    (image.dimensions() == (64, 64)).then(|| {
-        (
-            Arc::new(Texture {
-                width: 64,
-                height: 64,
-                rgba: image.into_raw(),
-            }),
-            look.model == horizon_launcher::skins::Model::Slim,
-        )
-    })
 }
 
 /// A plain figure's texture, for an account without a skin the preview can read: head and arms,
@@ -383,50 +349,6 @@ fn refresh(service: &Service, account: &account::Account, trip: &mut Trip) -> Re
     )
 }
 
-/// An offline name's trip: only what the service answers to anyone (`GET /v1/catalogue`, the
-/// item files) is asked — no session to prove, so nothing is sent and no syncing happens. The
-/// outfit is kept here instead: the kept one when there is one, else a fresh one that owns the
-/// whole catalogue to try on, with what still waits applied to it.
-fn browse(service: &Service, account: &account::Account, trip: &mut Trip) -> Result<(), Error> {
-    let catalogue = match service.catalogue() {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(c) = &trip.saved.catalogue {
-                trip.items = fetch_items(service, c);
-            }
-            return Err(e);
-        }
-    };
-    trip.items = fetch_items(service, &catalogue);
-    let mut saved = std::mem::take(&mut trip.saved);
-    if saved.me.is_none() {
-        let claim = catalogue.claim.clone();
-        let owned = catalogue
-            .items
-            .iter()
-            // Theme items are the launcher's colours, not worn on the player.
-            .filter(|e| e.slot != "theme")
-            .map(|e| e.id.clone())
-            .collect();
-        let mut me = Me {
-            uuid: account.uuid.clone(),
-            name: account.name.clone(),
-            owned,
-            equipped: std::collections::BTreeMap::new(),
-            visible: true,
-            claim,
-            purchases: Vec::new(),
-        };
-        for change in &saved.pending {
-            me.apply(change);
-        }
-        saved.me = Some(me);
-    }
-    saved.catalogue = Some(catalogue);
-    trip.saved = saved;
-    Ok(())
-}
-
 /// `founder_visor` → "Founder Visor", for the preview's made-up names.
 fn title_case(id: &str) -> String {
     id.split('_')
@@ -559,9 +481,8 @@ fn day(secs: i64) -> String {
 }
 
 impl Launcher {
-    /// On every visit to the page: what the page is for, kept on disk, shows at once — the
-    /// selected account's outfit, or an offline name's try-on — then the service's answer,
-    /// sending what waits. An offline name's trip signs in nowhere (`browse`).
+    /// On every visit to the page: the selected Microsoft account's kept outfit at once, then the
+    /// service's answer, sending what waits.
     pub(super) fn open_wardrobe(&mut self, cx: &mut Context<Self>) {
         let Some(account) = self.wardrobe_account() else {
             self.wardrobe = None;
@@ -582,23 +503,12 @@ impl Launcher {
         let session = keep.as_ref().and_then(|w| w.session.clone());
         // The view keeps its camera from the last visit.
         let viewer = keep.as_ref().and_then(|w| w.viewer.clone());
-        // An offline name tries the catalogue on without a session to prove; its picture comes
-        // from the skins folder when the name has one.
-        let offline = account.uuid.starts_with(OFFLINE_PREFIX);
-        let skin = if offline {
-            self.accounts
-                .looks
-                .get(&account.name.to_ascii_lowercase())
-                .and_then(|look| offline_skin(&account.name, look))
-        } else {
-            skin(&account)
-        };
         self.wardrobe = Some(Wardrobe {
             uuid: account.uuid.clone(),
             saved: saved.clone(),
             items: keep.map(|w| w.items).unwrap_or_default(),
             session: session.clone(),
-            skin,
+            skin: skin(&account, &resources),
             status: Status::Loading,
             busy: true,
             meanwhile: Vec::new(),
@@ -618,11 +528,7 @@ impl Launcher {
                 session,
                 result: Ok(()),
             };
-            trip.result = if offline {
-                browse(&service, &account, &mut trip)
-            } else {
-                refresh(&service, &account, &mut trip)
-            };
+            trip.result = refresh(&service, &account, &mut trip);
             if let Err(e) = trip.saved.save(&dir(), &account.uuid) {
                 eprintln!("Horizon: the outfit is not saved: {e}");
             }
@@ -700,13 +606,44 @@ impl Launcher {
         .detach();
     }
 
-    /// The account the page is for: the selected one if it signed in with Microsoft, or the
-    /// offline name playing (a pseudo account: [`offline_account`], never on the service).
+    /// The account the page is for: the selected one.
     fn wardrobe_account(&self) -> Option<account::Account> {
-        match self.accounts.player() {
-            account::Player::Microsoft(_) => self.accounts.selected().cloned(),
-            account::Player::Offline(name) => Some(offline_account(&name)),
-            account::Player::GameName => None,
+        self.accounts.selected().cloned()
+    }
+
+    /// The page can stay open while another player is selected (the account menu, a sign-in or
+    /// sign-out, another window): show that player's outfit before anything is clicked. The
+    /// last player's is set aside with whatever is still on its way, so that a player has one
+    /// Wardrobe and one trip at a time.
+    fn follow_selected_player(&mut self) {
+        let selected = self.accounts.selected().map(|a| a.uuid.clone());
+        if self.wardrobe.as_ref().map(|w| &w.uuid) == selected.as_ref() {
+            return;
+        }
+        let had = self.wardrobe.is_some();
+        let outgoing = self.wardrobe.as_ref().map(|w| w.uuid.clone());
+        let kept = (self.wardrobes_aside.iter()).position(|w| Some(&w.uuid) == selected.as_ref());
+        let kept = kept.map(|i| self.wardrobes_aside.swap_remove(i));
+        if let Some(mut last) = std::mem::replace(&mut self.wardrobe, kept) {
+            last.hover = None;
+            last.dragging = false;
+            self.wardrobes_aside.push(last);
+        }
+        self.wardrobe_reload = true;
+        // Selected elsewhere (another window, a sign-in): park the wish the shared switch
+        // holds with its owner, then the switch is the new player's, before any trip for
+        // them can succeed or fail. Chosen here, `play_as` already parked and pointed it
+        // (`mine_owner` is the new player), so the outgoing Wardrobe's wish is not parked
+        // again from a switch that no longer holds it.
+        if had || self.mine_owner.is_some() {
+            let owner = self.mine_owner.clone().or(outgoing);
+            if let Some(owner) = owner.filter(|o| Some(o.as_str()) != selected.as_deref()) {
+                self.park_mine(&owner);
+            }
+            match &selected {
+                Some(now) => self.point_mine(now),
+                None => self.mine_owner = None,
+            }
         }
     }
 
@@ -799,12 +736,28 @@ impl Launcher {
         if !trip.items.is_empty() {
             w.items = trip.items;
         }
-        if trip.session.is_some() {
-            w.session = trip.session;
+        w.session = trip.session;
+        // A change made while the service was answering is not in the trip's
+        // clone; it is sent below instead of being reverted.
+        let mut saved = trip.saved;
+        if trip.result.is_ok() {
+            confirm_to_the_game(&w.uuid, &saved);
         }
-        w.saved = trip.saved;
-        if trip.result.is_ok() && !w.uuid.starts_with(OFFLINE_PREFIX) {
-            tell_the_game(&w.uuid, &w.saved);
+        saved.absorb(&std::mem::take(&mut w.meanwhile));
+        if let Err(e) = saved.save(&dir(), &w.uuid) {
+            eprintln!("Horizon: the outfit is not saved: {e}");
+        }
+        // A failed trip can restore a waiting wish the shared switch no longer shows
+        // (its background save overwrote the parked wish before the player was
+        // reselected): the switch is pointed back at it below, once it is saved.
+        let restored = trip
+            .result
+            .is_err()
+            .then(|| waiting_visible(&saved))
+            .flatten();
+        w.saved = saved;
+        if trip.result.is_ok() {
+            tell_the_game(&w.uuid, &w.saved, selected);
         }
         w.status = match trip.result {
             Ok(()) => Status::Ready,
@@ -847,7 +800,7 @@ impl Launcher {
     }
 
     /// Wear `item` in `slot` (None: nothing there), or turn Show my cosmetics on or off: at once
-    /// here and on disk, then on the service. An offline name's change only reaches the disk.
+    /// here and on disk, then on the service.
     fn wardrobe_change(&mut self, change: Change, cx: &mut Context<Self>) {
         let Some(w) = self.selected_wardrobe() else {
             return;
@@ -878,8 +831,31 @@ impl Launcher {
         let Some(w) = self.wardrobe.as_mut() else {
             return;
         };
-        let offline = w.uuid.starts_with(OFFLINE_PREFIX);
-        let done: String = match &change {
+        if !w.session.as_ref().is_some_and(|s| s.live()) {
+            // Offline, or the session ended: it waits, and the next visit sends it.
+            w.toast = Some((
+                tr("Saved on this computer. It syncs when you're back online.").into(),
+                Instant::now(),
+            ));
+            return;
+        }
+        let uuid = w.uuid.clone();
+        self.wardrobe_send(&uuid, cx);
+    }
+
+    /// Sends what waits in `uuid`'s Wardrobe; a trip already on its way does so when it is back.
+    fn wardrobe_send(&mut self, uuid: &str, cx: &mut Context<Self>) {
+        let lang = game_language();
+        let Some(w) = self.wardrobe_of(uuid).filter(|w| !w.busy) else {
+            return;
+        };
+        let Some(session) = w.session.clone().filter(|s| s.live()) else {
+            return;
+        };
+        let Some(newest) = w.saved.pending.last() else {
+            return;
+        };
+        let done: String = match newest {
             Change::Equip { item: Some(id), .. } => {
                 let name = (w.saved.catalogue.iter())
                     .flat_map(|c| &c.items)
@@ -896,43 +872,6 @@ impl Launcher {
             Change::Visible(true) => tr("Other players see your cosmetics again.").into(),
             Change::Visible(false) => tr("Other players see you without your cosmetics.").into(),
         };
-        if let Change::Visible(on) = change {
-            // The game's switch shows the wish at once; its confirmation follows the service.
-            let home = backend::game_home();
-            let switches = Prefs {
-                mine: on,
-                ..Prefs::load(&home)
-            };
-            if let Err(e) = switches.save(&home) {
-                eprintln!("Horizon: the cosmetics switches are not saved: {e}");
-            }
-        }
-        w.saved.change(change);
-        if let Err(e) = w.saved.save(&dir(), &w.uuid) {
-            eprintln!("Horizon: the outfit is not saved: {e}");
-        }
-        w.seen = None;
-        self.restyle = true;
-        let Some(w) = self.wardrobe.as_mut() else {
-            return;
-        };
-        let Some(session) = w.session.clone().filter(|s| s.live()) else {
-            // Offline, or the session ended: it waits, and the next visit sends it. An offline
-            // name never sends: what it wears is only ever on this computer.
-            w.toast = Some((
-                tr(if offline {
-                    "Saved on this computer."
-                } else {
-                    "Saved on this computer. It syncs when you're back online."
-                })
-                .into(),
-                Instant::now(),
-            ));
-            return;
-        };
-        if w.busy {
-            return;
-        }
         w.busy = true;
         let (uuid, mut saved) = (w.uuid.clone(), w.saved.clone());
         let task = cx.background_executor().spawn(async move {
@@ -1703,8 +1642,7 @@ impl Launcher {
         }
     }
 
-    /// Over the page: the service out of reach, a failure, an account that owns nothing yet, or
-    /// the note an offline name gets instead of the shop's rows.
+    /// Over the page: offline, a failure, or an account that owns nothing yet.
     fn wardrobe_banner(&self, w: &Wardrobe, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.theme;
         let row = |said: String| {
@@ -1724,22 +1662,12 @@ impl Launcher {
         match &w.status {
             Status::Offline => {
                 let waiting = w.saved.pending.len();
-                let offline = w.uuid.starts_with(OFFLINE_PREFIX);
-                let mut said = if offline {
-                    // An offline name doesn't sync: what it wears is only on this computer.
-                    tr(
-                        "You're offline, so the catalogue can't load. What you wear here is \
-                         saved on this computer.",
-                    )
-                    .to_string()
-                } else {
-                    tr(
-                        "You're offline. You can still change what you wear: it saves on this \
-                         computer and syncs when you're back online.",
-                    )
-                    .to_string()
-                };
-                if waiting > 0 && !offline {
+                let mut said = tr(
+                    "You're offline. You can still change what you wear: it saves on this \
+                     computer and syncs when you're back online.",
+                )
+                .to_string();
+                if waiting > 0 {
                     said = format!(
                         "{said} {}",
                         trf(
@@ -1772,29 +1700,6 @@ impl Launcher {
             Status::Loading | Status::Ready => {}
         }
         let me = w.saved.me.as_ref()?;
-        // An offline name plays it honest: everything here is to try on, and nothing reaches
-        // the service; cosmetics other players see come from a Microsoft account.
-        if w.uuid.starts_with(OFFLINE_PREFIX) {
-            let sign_in = button(
-                "wardrobe-offline-sign-in",
-                "Sign in with Microsoft",
-                Kind::Secondary,
-                &t,
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.go(Page::Settings);
-                this.start_sign_in();
-                cx.notify();
-            }));
-            return Some(
-                row(tr(
-                    "You're playing without a Microsoft account. Everything here is to try on, \
-                     and it saves on this computer; sign in to wear cosmetics other players see.",
-                )
-                .into())
-                .child(sign_in),
-            );
-        }
         // Paddle doesn't sell where the player is: the founder set is claimed here.
         if me.claim.here() {
             let claim = button("wardrobe-claim", "Claim for free", Kind::Primary, &t);

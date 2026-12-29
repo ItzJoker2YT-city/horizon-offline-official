@@ -2573,66 +2573,6 @@ impl Accounts {
             .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
     }
 
-    /// Who plays now.
-    pub fn player(&self) -> Player {
-        match (self.selected(), &self.offline_selected) {
-            (Some(a), _) => Player::Microsoft(a.uuid.clone()),
-            (None, Some(name)) => Player::Offline(name.clone()),
-            (None, None) => Player::GameName,
-        }
-    }
-
-    /// Plays as `who`: an account, an offline name (kept, only beside an account that owns the
-    /// game), or the game's own name.
-    pub fn play_as(&mut self, store: &dyn SecretStore, who: Player) -> Result<(), String> {
-        self.play_as_with(store, who, false)
-    }
-
-    /// [`Self::play_as`], where `offline_without_owner` (the window's hidden developer option,
-    /// `backend::Settings::dev_offline`) lets an offline name play without an account that owns
-    /// the game.
-    pub fn play_as_with(
-        &mut self,
-        store: &dyn SecretStore,
-        who: Player,
-        offline_without_owner: bool,
-    ) -> Result<(), String> {
-        match who {
-            Player::Microsoft(uuid) => {
-                if !self.accounts.iter().any(|a| a.uuid == uuid) {
-                    return Err("That account isn't signed in.".into());
-                }
-                self.selected = Some(uuid);
-            }
-            Player::Offline(name) => {
-                if !(offline_without_owner || GATE_OPEN) && !self.has_owner(store) {
-                    return Err(OFFLINE_NEEDS_OWNER.into());
-                }
-                let name = self.add_offline(&name)?;
-                self.selected = None;
-                self.offline_selected = Some(name);
-            }
-            Player::GameName => {
-                self.selected = None;
-                self.offline_selected = None;
-            }
-        }
-        let rest: Vec<&str> = self
-            .accounts
-            .iter()
-            .filter(|a| Some(*a) != selected)
-            .map(|a| a.uuid.as_str())
-            .collect();
-        if rest.is_empty() {
-            return false;
-        }
-        // The rest from one snapshot where the store can (one file decrypt/parse, no per-account
-        // lock), stopping at the first owner and keeping keychain reads lazy: only reached when
-        // the selected account doesn't own it.
-        let mut owns = |text: &str| serde_json::from_str::<Secrets>(text).is_ok_and(|s| s.owns);
-        store.any_matching(&rest, &mut owns)
-    }
-
     /// Plays as the signed-in account `uuid`.
     pub fn play_as(&mut self, uuid: &str) -> Result<(), String> {
         if !self.accounts.iter().any(|a| a.uuid == uuid) {
@@ -2935,7 +2875,8 @@ pub fn launch_for_game(
     accounts: &mut Accounts,
 ) -> Result<Launch, NoOwner> {
     match launch(ep, client_id, store, accounts) {
-        Err(NoOwner) if offline_without_owner || GATE_OPEN => Ok(Launch::default()),
+        // This fork: no owner plays offline, as `GATE_OPEN` lets it.
+        Err(NoOwner) if GATE_OPEN => Ok(Launch::default()),
         pass => pass,
     }
 }
@@ -3279,23 +3220,15 @@ fn launch_as(
     accounts: &mut Accounts,
     who: &str,
 ) -> Result<Launch, String> {
-    let chosen = (
-        accounts.selected.clone(),
-        accounts.offline_selected.clone(),
-        accounts.offline.clone(),
-    );
-    let pass = accounts.play_as(store, who.clone()).and_then(|()| {
+    let chosen = accounts.selected.clone();
+    let pass = accounts.play_as(who).and_then(|()| {
         match launch(ep, client_id, store, accounts) {
             // This fork: no owner plays offline, as `launch_for_game` lets it.
             Err(NoOwner) if GATE_OPEN => Ok(Launch::default()),
             pass => pass.map_err(|e| e.to_string()),
         }
     });
-    (
-        accounts.selected,
-        accounts.offline_selected,
-        accounts.offline,
-    ) = chosen;
+    accounts.selected = chosen;
     pass
 }
 

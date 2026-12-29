@@ -841,77 +841,23 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
     clippy::assertions_on_constants,
     reason = "the fork's premise is the constant itself"
 )]
-fn offline_names_play_without_an_owner_in_this_fork() {
+fn no_owner_plays_offline_in_this_fork() {
     assert!(GATE_OPEN);
     let store = MemoryStore::default();
-    let mut accounts = Accounts::default();
-    accounts
-        .play_as(&store, Player::Offline("Builder_1".into()))
-        .unwrap();
-    assert_eq!(accounts.offline, ["Builder_1"]);
-    assert_eq!(accounts.player(), Player::Offline("Builder_1".into()));
-    // Signing the last owner out keeps the name, which still plays.
-    let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    accounts
-        .play_as(&store, Player::Offline("Builder_2".into()))
-        .unwrap();
-    accounts.remove(&store, UUID).unwrap();
-    assert!(!accounts.has_owner(&store));
-    // `launch` itself still tells there is no owner (downloads need one); the game's gate is
-    // open in this fork (`GATE_OPEN`), so `launch_for_game` no longer refuses the name.
+    // No account at all: `launch` tells there is no owner (downloads need one), but the game's
+    // gate is open in this fork (`GATE_OPEN`), so `launch_for_game` lets it start offline.
     let (_, ep) = mock(|m| m.owns_game = false);
+    let mut accounts = Accounts::default();
     assert_eq!(
         launch(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
         NoOwner::default()
     );
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false).unwrap();
-    assert!(pass.session.is_none() && pass.owner.is_none() && pass.offline.is_none());
-    let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false).unwrap();
-    assert!(pass.session.is_none() && pass.owner.is_none());
-}
-
-#[test]
-fn the_developer_option_plays_offline_names_without_an_owner() {
-    let store = MemoryStore::default();
-    let mut accounts = Accounts::default();
-    accounts
-        .play_as_with(&store, Player::Offline("Builder_1".into()), true)
-        .unwrap();
-    assert_eq!(accounts.player(), Player::Offline("Builder_1".into()));
-    assert_eq!(accounts.name_arg(), Some("Builder_1"));
-    // The game starts offline: no request, no session, and no owner to download the game for.
-    let (m, ep) = mock(|_| {});
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, true).unwrap();
-    assert!(pass.session.is_none() && pass.owner.is_none() && pass.offline.is_none());
-    assert!(m.lock().unwrap().log.is_empty());
-    // Beside an account the services say doesn't own the game: the same, still no owner.
-    let (_, ep) = mock(|m| m.owns_game = false);
-    let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    accounts
-        .play_as_with(&store, Player::Offline("Builder_1".into()), true)
-        .unwrap();
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, true).unwrap();
-    assert!(pass.session.is_none() && pass.owner.is_none());
-    assert!(!accounts.has_owner(&store));
-    // A real owner is still found and brings what it brings without the option.
-    let (_, ep) = mock(|_| {});
     let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-    assert_eq!(pass.session.unwrap().0.uuid, UUID);
-    accounts.save_to(&path).unwrap();
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(
-        saved,
-        serde_json::json!({ "accounts": accounts.accounts, "selected": UUID })
-    );
-    assert!(!dir.join("skins").exists());
-    // The developer option of 0.2.58 reads as nothing and is not written back.
-    let settings = crate::backend::Settings::parse(r#"{"dev_offline": true, "keep_versions": 3}"#);
-    let saved = serde_json::to_value(&settings).unwrap();
-    assert!(saved.get("dev_offline").is_none(), "{saved}");
-    assert_eq!(saved["keep_versions"], 3);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(pass.session.is_none() && pass.owner.is_none() && pass.offline.is_none());
+    // A signed-in owner is still found and brings what it brings.
+    let mut accounts = signed_in(&store, &secrets("mc-token", true));
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert!(pass.session.is_some());
 }
 
 #[test]
