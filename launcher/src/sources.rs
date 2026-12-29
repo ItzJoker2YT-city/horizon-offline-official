@@ -499,6 +499,60 @@ pub fn resolve(
     Ok(Resolved::Folder(linked.to_path_buf()))
 }
 
+/// The client libraries the version file in `linked` lists that the other launcher's folder
+/// lacks or keeps another build of (Prism Launcher's Mojang-patched LWJGL, #21403), each from the
+/// version file's URL and checked against its size and sha1, into the version's import
+/// (`imported`), which Prepare then keeps. The launcher's own folder is left as it is. A download
+/// that fails is a line in the log: Prepare then names the library and the download that has it.
+/// Like the version file's, these few files don't wait on a cancel. The URLs and checksums come
+/// only from the version file's bytes read once and checked against the pins: one changed
+/// after it was linked downloads nothing.
+fn download_libraries(
+    linked: &Path,
+    pins: &Pins,
+    imported: &Path,
+    fetch: Fetch,
+    log: &dyn Fn(String),
+) {
+    let v = &pins.version;
+    let manifest = linked.join("versions").join(v).join(format!("{v}.json"));
+    let Ok(manifest) = fs::read(&manifest) else {
+        return;
+    };
+    if !pins.manifests.contains(&sha1_hex(&manifest)) {
+        log(format!(
+            "{} is not the pinned {v} version file: no libraries are downloaded",
+            linked.join("versions").join(v).display()
+        ));
+        return;
+    }
+    let files: Vec<crate::downloads::Artifact> =
+        horizon_platform::prepare::artifacts::libraries_to_download(
+            &linked.join("libraries"),
+            &manifest,
+            imported,
+        )
+        .into_iter()
+        .map(|library| crate::downloads::Artifact {
+            url: library.url,
+            path: library.destination,
+            sha1: library.sha1,
+            size: library.size,
+        })
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    log(format!(
+        "Downloading {} libraries the folder lacks or has another build of from Mojang",
+        files.len()
+    ));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    if let Err(e) = crate::mojang::fetch_all(&files, crate::mojang::JOBS, fetch, &cancel, log) {
+        log(format!("A library could not be downloaded: {e}"));
+    }
+}
+
 /// A client jar the player picked themselves, wherever it is: checked against the pin, then
 /// linked into the official layout with the `libraries` and `assets` of the launcher folder it
 /// sits in (the closest folder above that has them), and the version JSON beside it or Mojang's.
