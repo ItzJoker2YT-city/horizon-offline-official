@@ -137,11 +137,29 @@ impl Launcher {
             .flex_col()
             .min_w_0()
             .pt(px(64. - crate::glass::CONTENT_INSET))
-            .child(self.edition_tabs(java.is_some(), cx))
-            .child(self.home_title(cx))
-            .child(self.played_text(cx))
-            .child(actions)
+            .child(motion::enter(
+                ElementId::named_usize("home-title", self.switches),
+                1,
+                self.home_title(cx),
+            ))
+            .child(motion::enter(
+                ElementId::named_usize("home-status", self.switches),
+                2,
+                self.played_text(cx),
+            ))
+            .child(motion::enter(
+                ElementId::named_usize("home-actions", self.switches),
+                3,
+                actions,
+            ))
             .children(self.glass_minecraft_actions(tag, prepared, java.is_some(), cx))
+            .children(self.prepare_notice(cx).map(|notice| notice.mt(px(12.))))
+            .children(self.held_notice(cx).map(|notice| notice.mt(px(12.))))
+            .children(
+                self.client_error
+                    .clone()
+                    .map(|error| play_notice(tr(&error).into(), &self.theme).mt(px(12.))),
+            )
     }
 
     /// Actions for the Minecraft files Horizon prepares from. The download takes them from

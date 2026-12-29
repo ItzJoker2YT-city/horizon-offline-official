@@ -750,19 +750,18 @@ enum Cmd {
     /// Prepare a version's resources from your own Minecraft install, or from Mojang
     Prepare {
         /// The game folder of the official launcher, Prism Launcher, MultiMC, the Modrinth App,
-        /// ATLauncher or GDLauncher, or a Minecraft client jar file itself (default: the jar or
-        /// folder chosen in the launcher, then every launcher's default)
+        /// ATLauncher or GDLauncher (default: the launcher's, then every launcher's default)
         #[arg(long, conflicts_with = "download")]
         minecraft: Option<PathBuf>,
-        /// Download Minecraft from Mojang's public files (no owning account needed), instead
-        /// of using an install
+        /// Download Minecraft from Mojang for the signed-in account that owns it, instead of
+        /// using an install
         #[arg(long)]
         download: bool,
         /// The installed version (default: the selected one)
         #[arg(long)]
         version: Option<String>,
     },
-    /// Start the client (offline without a signed-in Microsoft account)
+    /// Start the client (needs a signed-in Microsoft account that owns Minecraft: Java Edition)
     Play {
         /// Allow missing original Java asset/data jars to be downloaded from Modrinth
         #[arg(long)]
@@ -906,10 +905,9 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<AccountCmd>,
     },
-    /// Show the launcher's settings, or set one (the Settings page): selected-version TAG,
-    /// game-architecture auto|x64|arm64,
-    /// minecraft-dir PATH, minecraft-jar PATH (a client jar to prepare from), server-dir PATH
-    /// ("default" resets a folder or the jar), install-new-versions
+    /// Show the launcher's settings, or set one (the Settings page): selected-version TAG
+    /// (use this version for the selected Horizon instance), game-architecture auto|x64|arm64,
+    /// minecraft-dir PATH, minecraft-jar PATH (a client jar to prepare from), server-dir PATH ("default" resets a folder or the jar), install-new-versions
     /// on|off, prune-old-versions on|off (delete old versions after an install, keeping the
     /// ones instances use and the newest few), keep-versions N (how many of the
     /// newest to keep; "default" is 2), proxy http://host:port|socks5://host:port
@@ -1088,7 +1086,7 @@ pub fn command() -> clap::Command {
 pub const AI_COMMANDS: [&str; 2] = ["mcp", "agent-config"];
 
 /// The keys `settings` sets.
-const SETTING_KEYS: [&str; 16] = [
+const SETTING_KEYS: [&str; 15] = [
     "selected-version",
     "minecraft-dir",
     "minecraft-jar",
@@ -1221,29 +1219,25 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
     Ok(())
 }
 
-/// Every launcher setting, as `settings` shows them.
-fn settings_json(s: &backend::Settings) -> serde_json::Value {
-    serde_json::json!({
-        "selected_version": backend::resolve_version(None).ok(),
-        "game_architecture": s.game_architecture.name(),
-        "minecraft_dir": s.minecraft_dir,
-        "minecraft_jar": s.minecraft_jar,
-        "server_dir": backend::server_dir(None),
-        "install_new_versions": s.install_new_versions.unwrap_or(true),
-        "prune_old_versions": s.auto_prune(),
-        "keep_versions": s.keep_newest(),
-        "opening_animation": !s.skip_opening,
-        "game_args": s.game_args,
-        "proxy": s.proxy,
-        "desktop_entry": s.desktop_entry.unwrap_or(true),
-        "while_playing": s.while_playing.name(),
-        "language": s.language.map_or("system", |l| l.code()),
-        "accent": s.accent.name(),
-        "background": horizon_launcher::themes::background(&backend::data_dir(), s.background.as_deref()),
-        "native_profile": native_mods::Profile::chosen(s).name(),
-        "native_cache_gib": s.native_cache_gib.unwrap_or(native_mods::DEFAULT_CACHE_GIB),
-        "no_ai": backend::no_ai(),
-    })
+fn reject_native_build_json_diagnostics(
+    as_json: bool,
+    timings: bool,
+    verbose: bool,
+) -> Result<(), String> {
+    if as_json && (timings || verbose) {
+        return Err(tr("--timings and --verbose cannot be used with --json.").into());
+    }
+    Ok(())
+}
+
+fn validate_cli(cli: &Cli) -> Result<(), String> {
+    if let Some(Cmd::NativeBuild {
+        timings, verbose, ..
+    }) = &cli.command
+    {
+        reject_native_build_json_diagnostics(cli.json, *timings, *verbose)?;
+    }
+    Ok(())
 }
 
 /// Runs a subcommand and returns the exit code, or None when the window should open.
@@ -2343,8 +2337,8 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                 }));
             } else if accounts.accounts.is_empty() {
                 println!(
-                    "No Microsoft account signed in: Play starts offline. Online servers need \
-                     one: horizon-launcher account sign-in"
+                    "No Microsoft account signed in. Play needs one that owns Minecraft: Java \
+                     Edition: horizon-launcher account sign-in"
                 );
             } else {
                 for (a, status) in accounts.accounts.iter().zip(statuses) {
