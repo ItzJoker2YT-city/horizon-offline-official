@@ -3001,6 +3001,13 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
 fn turtle_ambient_silent(m: &Mob) -> bool {
     m.fluids.in_water || !m.on_ground || m.is_baby()
 }
+/// `AgeableMob.ageBoundaryReached` for a baby that was just aged: the game checks
+/// the vehicle of one that grew up on it (`Game::leave_outgrown_boat`).
+fn grew_up_aboard(m: &Mob, events: &mut Vec<MobEvent>) {
+    if !m.is_baby() && m.extra.mount.is_some() {
+        events.push(MobEvent::GrewUpAboard { mob: m.id });
+    }
+}
 /// `AgeableMob.aiStep` then `Animal.aiStep`, in that order on both the normal
 /// and NoAI paths. The common adult case (age 0, no love, no particle timer)
 /// is a no-op in both halves whatever the species or liveness -- `canAgeUp`
@@ -3054,6 +3061,7 @@ fn ageable_animal_step(
             // setAge at the age boundary: refreshDimensions.
             if m.extra.age >= 0 {
                 m.refresh_dimensions_after(w, bw, bh);
+                grew_up_aboard(m, events);
                 if m.species() == Species::Villager {
                     super::villager_brain::age_boundary_reached(m, w, level, events);
                 }
@@ -3294,23 +3302,24 @@ impl Mob {
     /// by the last tick) unless its own `isPushable` says otherwise
     /// (`Parrot.isPushable` is a plain true), nor a ridden horse
     /// (`AbstractHorse.isPushable` is `!isVehicle`). The ticking gate is
-    /// LivingEntity's own: the two overrides that never call super --
-    /// `Parrot.isPushable` (a plain true) and `AbstractHorse.isPushable`
-    /// (`!isVehicle`, the equines) -- bypass it entirely, while Creaking's
-    /// and Warden's overrides call super and keep it. The audited
-    /// `isPushable` declarations are Bat's and the armor stand's constant
-    /// false (neither a pushable mob here), the vehicles' plain true
-    /// (not mobs), and those five.
+    /// LivingEntity's own. Parrot, AbstractHorse and a content type with a
+    /// constant `is_pushable` bypass it. Creaking and Warden call super.
     pub fn pushable(&self) -> bool {
+        let declared = self.kind.flags.is_pushable;
         self.alive()
             && (self.entity_ticking
                 || self.species() == Species::Parrot
-                || super::equine::is_equine(self.species()))
-            && !matches!(self.species(), Species::Bat | Species::Shulker)
-            && (!self.on_climbable || self.species() == Species::Parrot)
-            && (self.species() != Species::Creaking || super::creaking::can_move(self))
-            && (self.species() != Species::Warden || !super::warden::digging_or_emerging(self))
-            && !(super::equine::is_equine(self.species()) && super::equine::is_vehicle(self))
+                || super::equine::is_equine(self.species())
+                || declared.is_some())
+            && declared.unwrap_or_else(|| {
+                !matches!(self.species(), Species::Bat | Species::Shulker)
+                    && (!self.on_climbable || self.species() == Species::Parrot)
+                    && (self.species() != Species::Creaking || super::creaking::can_move(self))
+                    && (self.species() != Species::Warden
+                        || !super::warden::digging_or_emerging(self))
+                    && !(super::equine::is_equine(self.species())
+                        && super::equine::is_vehicle(self))
+            })
     }
 }
 /// LivingEntity.onClimbable for the pusher (Spider.onClimbable: climbing a wall).
@@ -3419,6 +3428,12 @@ pub(super) fn push_entities(
     {
         m.damage(level, 6.0, Damage::of(DamageKind::Cramming));
         hurt_teleports(m, w, events);
+    }
+    // An empty doPush suppresses the contact effects (including Warden anger)
+    // and both impulses for this turn only. Cramming above still sees the crowd.
+    if m.kind.flags.skip_do_push {
+        super::world::give_push_targets(targets);
+        return;
     }
     // The server's collision cap, after the cramming check above, which counts every entity.
     let mut cap = Cap::new(m, w);
@@ -4029,6 +4044,9 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
 /// Mob.checkDespawn, before the tick. Returns false when the mob is discarded.
 fn check_despawn(m: &mut Mob, w: &MobWorld, nearest_player: Option<Vec3>, peaceful: bool) -> bool {
     let mut distance = nearest_player.map(|p| m.distance_sqr(p));
+    if let Some(fake) = w.fake_despawn_distance_sqr {
+        distance = Some(distance.map_or(fake, |d| d.min(fake)));
+    }
     // A loader block counts as a player for how far a monster is: for the idle roll as for the
     // hard distance. AI still sees only real players.
     if m.kind.category == "monster"
@@ -4680,6 +4698,7 @@ pub fn ate(m: &mut Mob, events: &mut Vec<MobEvent>) {
         if can_age_up(m) {
             // AgeableMob.ageUp(60)
             age_up(m, 60, false);
+            grew_up_aboard(m, events);
         }
     }
 }
@@ -4977,9 +4996,8 @@ fn tick_effects_in_world(
                 && let Some(chain) = m.extra.effect_chains.iter().position(|e| e.id == effect)
             {
                 let hidden = m.extra.effect_chains.remove(chain);
-                if effect == "minecraft:absorption" {
-                    m.absorption = m.absorption.min(4.0 * (hidden.amplifier + 1) as f32);
-                }
+                // The maximum after promotion includes the mob's base,
+                // equipment and modifiers. The clamp below uses that value.
                 m.extra.effects[pos] = super::StoredEffect::from_instance(effect, &hidden);
                 m.extra.effects[pos].pass_slot = Some(slot);
                 m.bump_effects_revision();
